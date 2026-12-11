@@ -53,6 +53,8 @@ pub enum Shape {
     Agents,
     /// A map of `{ kind, preset, model_policy }` tables.
     Launches,
+    /// A map of canonical provider name to remembered model ID.
+    ProviderModels,
 }
 
 const AGENT_FIELDS: &[&str] = &["name", "argv"];
@@ -208,6 +210,12 @@ pub fn write_of(path: &[SettingName<'_>]) -> Option<SettingWrite> {
             (Shape::Launches, [SettingName::Key(_), SettingName::Key("model_policy")]) => {
                 SettingWrite::Typed("a model policy")
             }
+            (Shape::ProviderModels, []) => {
+                SettingWrite::Typed("a table mapping provider names to model IDs")
+            }
+            (Shape::ProviderModels, [SettingName::Key(_)]) => {
+                SettingWrite::Text("a model identifier")
+            }
             _ => return None,
         });
     }
@@ -281,7 +289,7 @@ fn path_text(path: &std::path::Path) -> Option<String> {
     Some(path.display().to_string())
 }
 
-const CATALOG: [Entry; 39] = [
+const CATALOG: [Entry; 40] = [
     Entry {
         path: "desktop_notifications",
         shape: Shape::Toggle,
@@ -596,6 +604,17 @@ const CATALOG: [Entry; 39] = [
         show_off: |_| false,
     },
     Entry {
+        path: "operator.provider_models",
+        shape: Shape::ProviderModels,
+        owner: SettingOwner::Dashboard,
+        group: "Operator",
+        label: "Provider models",
+        off_state: None,
+        about: &["Last-used model ID per provider for /provider switching."],
+        value: |settings| display(&settings.operator.provider_models),
+        show_off: |_| false,
+    },
+    Entry {
         path: "operator.thinking_level",
         shape: Shape::Pick {
             options: &crate::OperatorThinkingLevel::NAMES,
@@ -801,6 +820,7 @@ mod tests {
                 "cursor_cloud_accounts",
                 "launch_choices",
                 "operator.model",
+                "operator.provider_models",
                 "operator.thinking_level",
                 "operator.sidebar",
                 "delegation.progress_deadline_ms",
@@ -1059,6 +1079,20 @@ mod tests {
             Some(&["kind", "preset", "model_policy"][..])
         );
         assert_eq!(element_fields("picker_roots"), None);
+        assert_eq!(
+            write_of(&dotted("operator.provider_models")),
+            Some(SettingWrite::Typed(
+                "a table mapping provider names to model IDs"
+            ))
+        );
+        assert_eq!(
+            write_of(&[
+                SettingName::Key("operator"),
+                SettingName::Key("provider_models"),
+                SettingName::Key("anthropic"),
+            ]),
+            Some(SettingWrite::Text("a model identifier"))
+        );
         assert_eq!(write_of(&dotted("quota.missing")), None);
         assert_eq!(
             write_of(&[

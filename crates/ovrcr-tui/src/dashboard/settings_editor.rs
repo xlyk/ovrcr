@@ -634,7 +634,8 @@ fn editor_kind(entry: &ovrcr_protocol::Entry, settings: &ovrcr_protocol::Setting
         ),
         ovrcr_protocol::Shape::Paths
         | ovrcr_protocol::Shape::Agents
-        | ovrcr_protocol::Shape::Launches => Kind::Fixed,
+        | ovrcr_protocol::Shape::Launches
+        | ovrcr_protocol::Shape::ProviderModels => Kind::Fixed,
     }
 }
 
@@ -4363,7 +4364,7 @@ mod tests {
         );
         let reading = report(Settings::default(), &[]);
         let rows = top_items(&reading);
-        let expected = if cfg!(target_os = "macos") { 39 } else { 38 };
+        let expected = if cfg!(target_os = "macos") { 40 } else { 39 };
         assert_eq!(rows.len(), expected);
         let mut ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
         ids.sort_unstable();

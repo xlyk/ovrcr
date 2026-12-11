@@ -561,6 +561,16 @@ fn mode_keymap(dashboard: &Dashboard) -> Vec<KeyGroup> {
                         native("Esc", "Close", Esc, KeyModifiers::NONE),
                     ],
                 }],
+                OperatorOverlayKeymap::ProviderPicker => vec![KeyGroup {
+                    title: "Operator provider".into(),
+                    keys: vec![
+                        native("↑/↓", "Select", KeyCode::Down, KeyModifiers::NONE),
+                        native("Enter", "Switch", Enter, KeyModifiers::NONE),
+                        native("→/Tab", "Models", KeyCode::Right, KeyModifiers::NONE),
+                        native("Ctrl-c", "Clear", Char('c'), KeyModifiers::CONTROL),
+                        native("Esc", "Close", Esc, KeyModifiers::NONE),
+                    ],
+                }],
                 OperatorOverlayKeymap::ModelPicker => vec![KeyGroup {
                     title: "Operator model".into(),
                     keys: vec![
@@ -641,6 +651,7 @@ fn mode_keymap(dashboard: &Dashboard) -> Vec<KeyGroup> {
                     native("PageUp", "Earlier", PageUp, KeyModifiers::NONE),
                     native("PageDown", "Later", PageDown, KeyModifiers::NONE),
                     native("Tab", "Composer", Tab, KeyModifiers::NONE),
+                    native("Ctrl-p", "Model", Char('p'), KeyModifiers::CONTROL),
                     native(
                         "Ctrl-t",
                         "Reasoning level",
@@ -657,6 +668,7 @@ fn mode_keymap(dashboard: &Dashboard) -> Vec<KeyGroup> {
             ),
             native("Shift-Enter", "Newline", Enter, KeyModifiers::SHIFT),
             native("Ctrl-l", "Toggle sidebar", Char('l'), KeyModifiers::CONTROL),
+            native("Ctrl-p", "Model", Char('p'), KeyModifiers::CONTROL),
             native(
                 "Ctrl-t",
                 "Reasoning level",
@@ -1401,9 +1413,11 @@ pub(super) fn operator_overlay_footer_lines(
     use unicode_width::UnicodeWidthStr;
 
     let typing_prefix = match dashboard.operator_overlay_keymap() {
-        Some(OperatorOverlayKeymap::ModelPicker | OperatorOverlayKeymap::SkillPicker) => {
-            Some("Type filter")
-        }
+        Some(
+            OperatorOverlayKeymap::ModelPicker
+            | OperatorOverlayKeymap::ProviderPicker
+            | OperatorOverlayKeymap::SkillPicker,
+        ) => Some("Type filter"),
         Some(OperatorOverlayKeymap::TreeBrowse) => Some("Type search"),
         Some(OperatorOverlayKeymap::TreeCustomInstructions) => Some("Type instructions"),
         _ => None,
@@ -1484,5 +1498,31 @@ mod local_terminals_binding_tests {
         assert_eq!(binding.name, "Automatic local terminals");
         assert!(binding.enabled());
         assert_eq!(binding.action, Action::CycleLocalTerminals);
+    }
+
+    #[test]
+    fn operator_keymap_exposes_ctrl_p_model_in_composer_and_transcript() {
+        let mut dashboard = Dashboard::new(ovrcr_protocol::TerminalSize { rows: 24, cols: 80 });
+        dashboard.open_operator();
+        assert!(
+            keymap(&dashboard).into_iter().any(|group| {
+                group
+                    .keys
+                    .iter()
+                    .any(|b| b.key == "Ctrl-p" && b.name == "Model")
+            }),
+            "Operator composer keymap must expose Ctrl-p Model"
+        );
+        let _ = dashboard.key(KeyCode::Tab);
+        assert!(dashboard.operator_transcript_focused());
+        assert!(
+            keymap(&dashboard).into_iter().any(|group| {
+                group
+                    .keys
+                    .iter()
+                    .any(|b| b.key == "Ctrl-p" && b.name == "Model")
+            }),
+            "Operator transcript keymap must expose Ctrl-p Model"
+        );
     }
 }

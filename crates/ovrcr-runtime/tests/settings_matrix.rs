@@ -90,6 +90,10 @@ const ENUMS: &[(&str, &str, &[&str])] = &[
 /// empty or home-dependent collection, or a string with its own format.
 const SAMPLES: &[(&str, &str)] = &[
     ("operator.model", "\"openai/matrix-model\""),
+    (
+        "operator.provider_models",
+        "{ anthropic = \"claude-sonnet-4-5\" }",
+    ),
     ("delegation.allowed_harnesses", "[\"pi\", \"codex\"]"),
     ("delegation.allowed_models", "[\"test/model\"]"),
     ("delegation.default_model", "\"test/model\""),
@@ -408,6 +412,7 @@ fn matrix_covers_every_declared_setting() {
             "cursor_cloud_accounts",
             "launch_choices",
             "operator.model",
+            "operator.provider_models",
             "operator.thinking_level",
             "operator.sidebar",
             "delegation.progress_deadline_ms",
@@ -429,8 +434,8 @@ fn matrix_covers_every_declared_setting() {
         kinds,
         [
             Bool, Bool, Str, Bool, Str, Str, Str, Bool, Str, Array, Str, Bool, Bool, Str, Str, Str,
-            Str, Str, Str, Bool, Str, Bool, Array, Array, Table, Str, Str, Bool, Integer, Bool,
-            Array, Array, Str, Str, Integer, Integer, Bool, Integer, Str,
+            Str, Str, Str, Bool, Str, Bool, Array, Array, Table, Str, Table, Str, Bool, Integer,
+            Bool, Array, Array, Str, Str, Integer, Integer, Bool, Integer, Str,
         ]
     );
     // Every test-side table names a declared setting, so none goes stale.

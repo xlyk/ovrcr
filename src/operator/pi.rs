@@ -14,13 +14,13 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -28,8 +28,10 @@ const PROFILE_DIR: &str = "operator-pi";
 const WORKDIR_DIR: &str = "operator-workdir";
 const TURNS_DIR: &str = "turns";
 const EXTENSION_FILE: &str = "pi-operator-extension.mjs";
+const AUTH_FILE: &str = "auth.json";
 const TOOLS: &str = "read,bash,edit,write,watch_sessions";
 const MODEL_DEADLINE: Duration = Duration::from_secs(20);
+const AUTH_CHECK_DEADLINE: Duration = Duration::from_secs(10);
 const MODEL_LIMIT: usize = 4096;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -163,6 +165,50 @@ pub struct OperatorModel {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthCredentialKind {
+    ApiKey,
+    Command,
+    OAuth,
+    Other(String),
+}
+
+impl AuthCredentialKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::Command => "command",
+            Self::OAuth => "oauth",
+            Self::Other(kind) => kind.as_str(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderAuthEntry {
+    pub provider: String,
+    pub kind: AuthCredentialKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthCheckStatus {
+    Ready,
+    NotReady,
+    Invalid,
+    Unavailable,
+}
+
+impl AuthCheckStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::NotReady => "not_ready",
+            Self::Invalid => "invalid",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// Paths this profile owns inside one OVRCR instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PiPaths {
@@ -193,6 +239,14 @@ pub fn attempt_dir(paths: &PiPaths, turn: OperatorTurnId) -> PathBuf {
 /// Deterministic native session identity for the singleton conversation.
 pub fn conversation_session_id(conversation: OperatorConversationId) -> String {
     format!("operator-{}", conversation.0)
+}
+
+/// Resolve and validate the default instance profile.
+pub fn resolve_paths() -> Result<PiPaths, PiError> {
+    let instance = crate::config::RegistryPath::resolve()
+        .map_err(|_| PiError::context("OVRCR instance directory is unavailable"))?
+        .0;
+    paths(&instance)
 }
 
 /// Resolve and validate the instance profile. Creates `operator-pi`,
@@ -369,6 +423,203 @@ fn materialize_private_file(
         Ok(())
     })();
     write.map_err(|error| PiError::integration(format!("materialize Operator {label}: {error}")))
+}
+
+fn check_private_auth_file(path: &Path) -> Result<bool, PiError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(PiError::context(format!(
+                    "{} is not a private regular file",
+                    path.display()
+                )));
+            }
+            let current = unsafe { libc::geteuid() } as u32;
+            if owner_rejected(metadata.uid(), current) || (metadata.mode() & 0o077) != 0 {
+                return Err(PiError::context(format!(
+                    "{} must be owned privately with mode 0600",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(PiError::context(format!(
+            "inspect {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn read_auth_map(paths: &PiPaths) -> Result<(bool, serde_json::Map<String, Value>), PiError> {
+    let auth_path = paths.profile.join(AUTH_FILE);
+    if !check_private_auth_file(&auth_path)? {
+        return Ok((false, serde_json::Map::new()));
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&auth_path)
+        .map_err(|error| PiError::context(format!("open {}: {error}", auth_path.display())))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| PiError::context(format!("read {}: {error}", auth_path.display())))?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| PiError::context(format!("{} is malformed JSON", auth_path.display())))?;
+    let Value::Object(map) = value else {
+        return Err(PiError::context(format!(
+            "{} must contain a JSON object",
+            auth_path.display()
+        )));
+    };
+    Ok((true, map))
+}
+
+fn write_auth_map(paths: &PiPaths, map: &serde_json::Map<String, Value>) -> Result<(), PiError> {
+    let auth_path = paths.profile.join(AUTH_FILE);
+    check_private_auth_file(&auth_path)?;
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(map.clone()))
+        .map_err(|_| PiError::integration("serialize Operator auth.json"))?;
+    bytes.push(b'\n');
+    materialize_private_file(&paths.profile, &auth_path, &bytes, AUTH_FILE)
+}
+
+/// Save an API key or `!command` secret-manager entry in `<instance>/operator-pi/auth.json`
+/// with mode 0600, preserving all other providers. Secrets never appear in errors.
+pub fn set_api_key_auth(
+    paths: &PiPaths,
+    provider: &str,
+    secret_or_command: &str,
+    force: bool,
+) -> Result<(String, AuthCredentialKind), PiError> {
+    let canonical = crate::protocol::canonical_operator_provider(provider);
+    if crate::protocol::validate_operator_provider_key(&canonical).is_err() {
+        return Err(PiError::request("Operator provider name is invalid."));
+    }
+    let value = secret_or_command.trim();
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(PiError::request(
+            "API key or command must be non-empty and single-line.",
+        ));
+    }
+    if let Some(cmd) = value.strip_prefix('!')
+        && cmd.trim().is_empty()
+    {
+        return Err(PiError::request("Secret-manager command cannot be empty."));
+    }
+    let (_, mut map) = read_auth_map(paths)?;
+    if map.contains_key(&canonical) && !force {
+        return Err(PiError::request(format!(
+            "Credential already configured for \"{canonical}\"; pass --force to overwrite."
+        )));
+    }
+    let kind = if value.starts_with('!') {
+        AuthCredentialKind::Command
+    } else {
+        AuthCredentialKind::ApiKey
+    };
+    map.insert(
+        canonical.clone(),
+        json!({
+            "type": "api_key",
+            "key": value,
+        }),
+    );
+    write_auth_map(paths, &map)?;
+    Ok((canonical, kind))
+}
+
+/// Remove a stored credential from `<instance>/operator-pi/auth.json`.
+pub fn remove_auth(paths: &PiPaths, provider: &str) -> Result<(String, bool), PiError> {
+    let canonical = crate::protocol::canonical_operator_provider(provider);
+    if crate::protocol::validate_operator_provider_key(&canonical).is_err() {
+        return Err(PiError::request("Operator provider name is invalid."));
+    }
+    let (exists, mut map) = read_auth_map(paths)?;
+    let removed = map.remove(&canonical).is_some();
+    if exists && removed {
+        write_auth_map(paths, &map)?;
+    }
+    Ok((canonical, removed))
+}
+
+/// List configured providers and credential kinds in `<instance>/operator-pi/auth.json`
+/// without exposing secret values.
+pub fn list_auth_entries(paths: &PiPaths) -> Result<Vec<ProviderAuthEntry>, PiError> {
+    let (_, map) = read_auth_map(paths)?;
+    let mut entries: Vec<ProviderAuthEntry> = map
+        .into_iter()
+        .map(|(provider, entry)| {
+            let kind = match entry.get("type").and_then(Value::as_str) {
+                Some("api_key") => {
+                    if entry
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|key| key.starts_with('!'))
+                    {
+                        AuthCredentialKind::Command
+                    } else {
+                        AuthCredentialKind::ApiKey
+                    }
+                }
+                Some("oauth") => AuthCredentialKind::OAuth,
+                Some(other) => AuthCredentialKind::Other(other.to_owned()),
+                None => AuthCredentialKind::Other("unknown".to_owned()),
+            };
+            ProviderAuthEntry { provider, kind }
+        })
+        .collect();
+    entries.sort_by(|a, b| a.provider.cmp(&b.provider));
+    Ok(entries)
+}
+
+/// Run `pi auth check --provider <provider> --json` inside the isolated profile.
+pub fn check_provider_auth(paths: &PiPaths, provider: &str) -> AuthCheckStatus {
+    let Ok(program) = executable() else {
+        return AuthCheckStatus::Unavailable;
+    };
+    let mut command = Command::new(program);
+    command
+        .args(["auth", "check", "--provider", provider, "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if configure(&mut command, paths).is_err() {
+        return AuthCheckStatus::Unavailable;
+    }
+    let Ok(mut child) = command.spawn() else {
+        return AuthCheckStatus::Unavailable;
+    };
+    let deadline = Instant::now() + AUTH_CHECK_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return AuthCheckStatus::Unavailable;
+            }
+        }
+    }
+    let Some(mut stdout) = child.stdout.take() else {
+        return AuthCheckStatus::Unavailable;
+    };
+    let mut buf = Vec::new();
+    if stdout.read_to_end(&mut buf).is_err() {
+        return AuthCheckStatus::Unavailable;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&buf) else {
+        return AuthCheckStatus::Unavailable;
+    };
+    match value.get("status").and_then(Value::as_str) {
+        Some("ready") => AuthCheckStatus::Ready,
+        Some("not_ready") => AuthCheckStatus::NotReady,
+        Some("invalid") => AuthCheckStatus::Invalid,
+        _ => AuthCheckStatus::Unavailable,
+    }
 }
 
 /// Managed-run launcher. `session_dir` is private and owned by one worker run.
@@ -632,6 +883,7 @@ const FORBIDDEN_ENV: &[&str] = &[
     "DEEPSEEK_API_KEY",
     "NVIDIA_API_KEY",
     "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
     "COPILOT_GITHUB_TOKEN",
     "MISTRAL_API_KEY",
     "GROQ_API_KEY",
@@ -709,6 +961,7 @@ mod tests {
         "OPENAI_API_KEY",
         "XAI_API_KEY",
         "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
         "HF_TOKEN",
         "AWS_ACCESS_KEY_ID",
         "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
@@ -1462,5 +1715,111 @@ mod tests {
         // Cross-module contract: RPC framing must admit a full 16 MiB record.
         let frame_limit = crate::operator::rpc::FRAME_LIMIT;
         assert!(frame_limit >= 16 * 1024 * 1024, "frame limit {frame_limit}");
+    }
+
+    #[test]
+    fn auth_json_set_preserve_overwrite_remove_status_and_privacy() {
+        let instance = temp_instance();
+        let paths = paths(instance.path()).unwrap();
+        let secret_claude = "sk-ant-secret-sentinel-1234";
+        let secret_gemini = "AIza-gemini-secret-sentinel-5678";
+
+        let (provider, kind) = set_api_key_auth(&paths, "claude", secret_claude, false).unwrap();
+        assert_eq!(provider, "anthropic");
+        assert_eq!(kind, AuthCredentialKind::ApiKey);
+
+        let auth_path = paths.profile.join("auth.json");
+        let meta = fs::symlink_metadata(&auth_path).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+
+        // Preserve existing entries when adding another provider via alias.
+        let (provider, kind) = set_api_key_auth(&paths, "gemini", secret_gemini, false).unwrap();
+        assert_eq!(provider, "google");
+        assert_eq!(kind, AuthCredentialKind::ApiKey);
+
+        let entries = list_auth_entries(&paths).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                ProviderAuthEntry {
+                    provider: "anthropic".into(),
+                    kind: AuthCredentialKind::ApiKey,
+                },
+                ProviderAuthEntry {
+                    provider: "google".into(),
+                    kind: AuthCredentialKind::ApiKey,
+                },
+            ]
+        );
+
+        // Refuse overwrite without --force and never leak secrets in errors.
+        let new_secret = "sk-ant-new-secret-9999";
+        let err = set_api_key_auth(&paths, "anthropic", new_secret, false).unwrap_err();
+        assert!(!err.detail().contains(new_secret));
+        assert!(!err.detail().contains(secret_claude));
+
+        // --force replaces with !command and classifies as Command.
+        let (provider, kind) = set_api_key_auth(
+            &paths,
+            "anthropic",
+            "!op read op://Private/Claude/key",
+            true,
+        )
+        .unwrap();
+        assert_eq!(provider, "anthropic");
+        assert_eq!(kind, AuthCredentialKind::Command);
+
+        let entries = list_auth_entries(&paths).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                ProviderAuthEntry {
+                    provider: "anthropic".into(),
+                    kind: AuthCredentialKind::Command,
+                },
+                ProviderAuthEntry {
+                    provider: "google".into(),
+                    kind: AuthCredentialKind::ApiKey,
+                },
+            ]
+        );
+
+        // Empty or multiline values fail without leaking secret bytes.
+        let multiline = "sk-secret-line1\nsk-secret-line2";
+        let err = set_api_key_auth(&paths, "openai", multiline, false).unwrap_err();
+        assert!(!err.detail().contains("sk-secret-line1"));
+        assert!(set_api_key_auth(&paths, "openai", "   ", false).is_err());
+        assert!(set_api_key_auth(&paths, "openai", "!", false).is_err());
+
+        // Remove works with aliases and preserves other entries.
+        let (removed_provider, removed) = remove_auth(&paths, "claude").unwrap();
+        assert_eq!(removed_provider, "anthropic");
+        assert!(removed);
+        let (_, removed_again) = remove_auth(&paths, "anthropic").unwrap();
+        assert!(!removed_again);
+        assert_eq!(
+            list_auth_entries(&paths).unwrap(),
+            vec![ProviderAuthEntry {
+                provider: "google".into(),
+                kind: AuthCredentialKind::ApiKey,
+            }]
+        );
+
+        // Reject group/world-accessible auth.json and symlinked auth.json.
+        fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(list_auth_entries(&paths).is_err());
+        assert!(set_api_key_auth(&paths, "openai", "sk-x", true).is_err());
+
+        fs::remove_file(&auth_path).unwrap();
+        let victim = instance.path().join("victim.json");
+        fs::write(&victim, b"{\"secret\":\"keep\"}").unwrap();
+        std::os::unix::fs::symlink(&victim, &auth_path).unwrap();
+        assert!(list_auth_entries(&paths).is_err());
+        assert!(set_api_key_auth(&paths, "openai", "sk-x", true).is_err());
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "{\"secret\":\"keep\"}"
+        );
     }
 }

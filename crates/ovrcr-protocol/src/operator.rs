@@ -4,7 +4,7 @@ pub use skills::OperatorSkillSelection;
 
 use crate::{SessionId, SessionRunId, SupervisorAuth};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 pub const MAX_OPERATOR_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_OPERATOR_BATCH_EVENTS: usize = 32;
@@ -519,6 +519,65 @@ pub fn validate_operator_model(value: &str) -> Result<(), String> {
         Err("invalid operator model".into())
     }
 }
+
+/// First-class Operator providers presented in setup status and `/provider`.
+pub const FIRST_CLASS_OPERATOR_PROVIDERS: &[(&str, &str)] = &[
+    ("anthropic", "Claude API"),
+    ("google", "Gemini API"),
+    ("openai", "OpenAI"),
+    ("deepseek", "DeepSeek"),
+];
+
+/// Map friendly provider aliases (`claude`, `gemini`, `gpt`, etc.) to Pi's
+/// canonical provider IDs.
+pub fn canonical_operator_provider(input: &str) -> String {
+    let normalized = input.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "claude" | "anthropic" => "anthropic".to_owned(),
+        "gemini" | "google" | "google-gemini" => "google".to_owned(),
+        "gpt" | "openai" => "openai".to_owned(),
+        "codex" | "openai-codex" => "openai-codex".to_owned(),
+        "deepseek" => "deepseek".to_owned(),
+        _ => normalized,
+    }
+}
+
+/// Human-friendly display label for known canonical providers.
+pub fn operator_provider_label(provider: &str) -> Option<&'static str> {
+    FIRST_CLASS_OPERATOR_PROVIDERS
+        .iter()
+        .find(|(id, _)| *id == provider)
+        .map(|(_, label)| *label)
+}
+
+/// Default environment variable carrying an API key for `provider`, if any.
+pub fn operator_provider_env_var(provider: &str) -> Option<&'static str> {
+    match provider {
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "google" => Some("GEMINI_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        "deepseek" => Some("DEEPSEEK_API_KEY"),
+        _ => None,
+    }
+}
+
+/// Validate a canonical provider key stored in `operator.provider_models` or `auth.json`.
+pub fn validate_operator_provider_key(provider: &str) -> Result<(), String> {
+    validate_token(provider)?;
+    if provider.trim() != provider || provider.contains('/') {
+        return Err("invalid operator provider".into());
+    }
+    Ok(())
+}
+
+/// Validate a model ID stored under `operator.provider_models.<provider>`.
+pub fn validate_operator_model_id(model_id: &str) -> Result<(), String> {
+    validate_token(model_id)?;
+    if model_id.trim() != model_id {
+        return Err("invalid operator model id".into());
+    }
+    Ok(())
+}
 fn validate_text(value: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > MAX_OPERATOR_TEXT_BYTES || value.contains('\0') {
         Err("invalid operator text bounds".into())
@@ -777,6 +836,8 @@ pub struct OperatorExchangeResult {
 pub struct OperatorSettings {
     /// `provider/model`; unset means the dedicated Pi profile's current default.
     pub model: Option<String>,
+    /// Last-used model ID per canonical provider for 1-step `/provider` switching.
+    pub provider_models: BTreeMap<String, String>,
     pub thinking_level: OperatorThinkingLevel,
     /// Whether the Dashboard shows the Operator section in its sidebar.
     pub sidebar: bool,
@@ -786,6 +847,7 @@ impl Default for OperatorSettings {
     fn default() -> Self {
         Self {
             model: None,
+            provider_models: BTreeMap::new(),
             thinking_level: OperatorThinkingLevel::default(),
             sidebar: true,
         }
@@ -1584,5 +1646,40 @@ mod tests {
                 response
             );
         }
+    }
+
+    #[test]
+    fn provider_aliases_env_vars_and_validation_match_contract() {
+        assert_eq!(canonical_operator_provider("Claude"), "anthropic");
+        assert_eq!(canonical_operator_provider(" anthropic "), "anthropic");
+        assert_eq!(canonical_operator_provider("gemini"), "google");
+        assert_eq!(canonical_operator_provider("google-gemini"), "google");
+        assert_eq!(canonical_operator_provider("gpt"), "openai");
+        assert_eq!(canonical_operator_provider("codex"), "openai-codex");
+        assert_eq!(canonical_operator_provider("DeepSeek"), "deepseek");
+        assert_eq!(canonical_operator_provider("openrouter"), "openrouter");
+
+        assert_eq!(
+            operator_provider_env_var("anthropic"),
+            Some("ANTHROPIC_API_KEY")
+        );
+        assert_eq!(operator_provider_env_var("google"), Some("GEMINI_API_KEY"));
+        assert_eq!(operator_provider_env_var("openai"), Some("OPENAI_API_KEY"));
+        assert_eq!(
+            operator_provider_env_var("deepseek"),
+            Some("DEEPSEEK_API_KEY")
+        );
+        assert_eq!(operator_provider_env_var("openrouter"), None);
+
+        assert!(validate_operator_provider_key("anthropic").is_ok());
+        assert!(validate_operator_provider_key("openai-codex").is_ok());
+        assert!(validate_operator_provider_key("anthropic/claude").is_err());
+        assert!(validate_operator_provider_key(" anthropic").is_err());
+        assert!(validate_operator_provider_key("").is_err());
+
+        assert!(validate_operator_model_id("claude-sonnet-4-5").is_ok());
+        assert!(validate_operator_model_id("vendor/sub").is_ok());
+        assert!(validate_operator_model_id(" model").is_err());
+        assert!(validate_operator_model_id("").is_err());
     }
 }

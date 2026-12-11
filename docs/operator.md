@@ -34,6 +34,33 @@ native pi commands and starts pi in the dedicated profile, where you can:
 Leave that session when you are done. OVRCR records the profile's current default
 model; it never copies your personal pi profile, its credentials or its settings.
 
+To configure API-key providers (such as Claude via Anthropic, Gemini via Google,
+OpenAI, or DeepSeek) without running an interactive Pi session, use
+`ovrcr operator auth`:
+
+```sh
+ovrcr operator auth set claude --from-env
+ovrcr operator auth set gemini --command "op read op://Personal/Gemini/api-key"
+ovrcr operator auth status
+ovrcr operator auth remove claude
+```
+
+- `ovrcr operator auth set <provider>` accepts canonical provider names or
+  aliases (`anthropic`/`claude`, `google`/`gemini`, `openai`/`gpt`,
+  `openai-codex`/`codex`, `deepseek`) and reads the key from `--from-env [VAR]`
+  (defaulting to the provider's standard variable such as `ANTHROPIC_API_KEY`,
+  `GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`), `--command CMD`
+  (stored as a `!<command>` entry in Pi's `auth.json`), an interactive masked
+  terminal prompt, or piped stdin. Pass `--force` to replace an existing entry.
+- `ovrcr operator auth status [--json]` lists configured providers and their
+  credential kinds (`api_key`, `command`, `oauth`, or `other`).
+- `ovrcr operator auth remove <provider>` removes that provider's stored entry
+  while keeping other providers intact.
+
+Credentials are stored atomically in `<instance>/operator-pi/auth.json` (mode
+`0600`) and are never printed in CLI text, `--json` output, IPC payloads, or TUI
+state.
+
 List the models the dedicated profile can currently discover:
 
 ```sh
@@ -373,16 +400,17 @@ never silently follows the Dashboard selection.
 Typing a single-segment `/command` at the very start of the full Operator
 composer opens a live slash-command menu above the input rule (`Up`/`Down`
 select, `Tab` autocomplete, `Enter` run, `Esc` dismiss menu only while keeping
-the draft). Both the full composer and Quick message (`Ctrl-o`) support eight
-built-in slash commands (`/copy`, `/thinking`, `/model`, `/new`, `/session`,
-`/compact`, `/tree`, `/skills`), plus explicit `/skill:<name> [request]` submission.
+the draft). Both the full composer and Quick message (`Ctrl-o`) support nine
+built-in slash commands (`/copy`, `/thinking`, `/provider`, `/model`, `/new`,
+`/session`, `/compact`, `/tree`, `/skills`), plus explicit `/skill:<name> [request]` submission.
 Multi-segment Unix paths such as `/etc/hosts` or drafts
 with leading whitespace (` /copy`) submit as normal user prompts, whereas an
 unknown single-segment `/command` is rejected locally with the draft preserved.
-In Quick message, `/copy`, `/thinking <level>`, `/model default`, exact
-`/model <provider/id>` matches and `/new` complete directly; `/session`,
-`/compact`, `/tree`, bare `/thinking`, bare `/model` and filtered
-`/model <query>` and `/skills` transition into the full Operator view.
+In Quick message, `/copy`, `/thinking <level>`, direct `/provider <name>`
+switches (when a remembered or sole model exists), `/model default`, exact or
+unambiguous `/model <query>` matches and `/new` complete directly; `/session`,
+`/compact`, `/tree`, bare `/thinking`, bare `/provider`, ambiguous `/provider` or
+`/model <query>` searches and `/skills` transition into the full Operator view.
 
 `/skills [request]` opens the shipped catalog without starting model work. Type
 to search names and purposes, use Up/Down to select, then Enter or click a row
@@ -414,33 +442,56 @@ a later cold start. Native Pi commands such as `/reload` are not forwarded.
   `/thinking <level>` saves `default`, `off`, `minimal`, `low`, `medium`,
   `high`, `xhigh` or `max` immediately.
 
-Change the model with `/model` in Operator or Quick message (`Ctrl-o`), in Settings,
-or in the instance's `dashboard.toml`:
+Change the provider or model with `/provider`, `/model` or `Ctrl-p` in
+Operator, `/provider` or `/model` in Quick message (`Ctrl-o`), in Settings, or
+in the instance's `dashboard.toml`:
 
 ```toml
 [operator]
 model = "provider/model"
+
+[operator.provider_models]
+anthropic = "claude-sonnet-4-6"
+google = "gemini-2.5-pro"
 ```
 
 In the Operator composer or Quick message:
 
-- `/model` queries the dedicated `operator-pi` profile catalog and opens a
+- `/provider` opens a searchable provider picker listing configured providers
+  first (with model counts and remembered model), followed by unconfigured
+  first-class providers (`anthropic`, `google`, `openai`, `deepseek`) with
+  `ovrcr operator auth set <provider>` guidance. `Enter` switches immediately to
+  the provider's remembered model in `[operator.provider_models]` (or sole
+  model), or opens `/model` filtered to `{provider}/`; `→` or `Tab` drills
+  directly into `{provider}/` models.
+- `/provider <name>` accepts canonical names or aliases (`claude` → `anthropic`,
+  `gemini` → `google`, `gpt` → `openai`, `codex` → `openai-codex`, `deepseek`)
+  and switches directly (including from Quick message) when a valid remembered
+  or sole model exists, shows `ovrcr operator auth set <provider>` for an
+  unconfigured first-class provider, or opens the filtered picker.
+- `/model` (or `Ctrl-p` from Operator composer or transcript focus) queries the
+  dedicated `operator-pi` profile catalog and opens a provider-grouped,
   searchable picker with `Harness default` first, followed by discovered
-  `provider/id` models, marking the active `operator.model` setting;
+  `provider/id` models sorted active provider first, marking the active
+  `operator.model` setting;
 - `/model default` resets `operator.model` to `Harness default` immediately;
-- `/model <provider/id>` switches `operator.model` immediately on an exact match in
-  the dedicated profile catalog, while any partial `/model <query>` opens the
-  picker pre-filtered by `<query>` (transitioning from Quick message into full
-  Operator when needed).
+- `/model <query>` uses multi-token and provider-alias matching; it switches
+  `operator.model` immediately (and remembers the choice under
+  `operator.provider_models.<provider>`) on an exact `provider/id`,
+  alias-expanded `provider/id`, unique exact `id`, or unique multi-token match,
+  and otherwise opens the picker pre-filtered by `<query>` (transitioning from
+  Quick message into full Operator when needed).
 
 The value is one exact `provider/model` identifier; the model id may contain
 further slashes. Leave it unset to use the dedicated Pi profile's default captured
-when the worker starts. An explicit value is captured with the accepted message,
+when the worker starts. Selecting any explicit `provider/model` through `/model`,
+`/provider`, or `Ctrl-p` also saves `[operator.provider_models]` for quick
+one-step provider switching. An explicit value is captured with the accepted message,
 including warm turns, so a later settings edit cannot change a turn that is
 already running. Model
 availability is checked against the profile's own catalog; there is no fallback to
-another model. A missing model is fixed with `ovrcr operator setup`, not by editing
-an identifier you guessed.
+another model. A missing model is fixed with `ovrcr operator auth set <provider>`
+or `ovrcr operator setup`, not by editing an identifier you guessed.
 
 pi compacts the conversation automatically when its context fills. To compact
 context on demand before hitting model limits, run `/compact` or

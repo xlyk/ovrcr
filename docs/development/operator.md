@@ -13,8 +13,9 @@ work lease, that process stays live across warm user turns on the same run.
 
 ## Package layout
 
-- `src/operator/pi.rs` — executable resolution, the dedicated profile, launch
-  command construction, the system-only CLI guide, complete asset materialization,
+- `src/operator/pi.rs` — executable resolution, the dedicated profile, atomic
+  `auth.json` credential management (`ovrcr operator auth`), launch command
+  construction, the system-only CLI guide, complete asset materialization,
   extension materialization and bounded model listing.
 - `src/operator/rpc.rs` — the blocking, bounded JSONL child driver shared by the
   worker and `ovrcr operator models`.
@@ -44,6 +45,7 @@ All Operator state lives inside the instance directory (`RegistryPath::resolve`)
 | Path | Mode | Purpose |
 | --- | --- | --- |
 | `<instance>/operator-pi` | 0700 | Pi's `PI_CODING_AGENT_DIR`: native auth, models and settings |
+| `<instance>/operator-pi/auth.json` | 0600 | Native Pi credentials managed atomically by Pi or `ovrcr operator auth` |
 | `<instance>/operator-pi/<registered-skill>` | 0700 | Owned skill directory and supporting subdirectories |
 | `<instance>/operator-pi/<registered-skill>/SKILL.md` | 0600 | Explicitly loaded bundled instructions |
 | `<instance>/operator-pi/<registered-skill>/references/*` | 0600 | Required supporting references |
@@ -67,8 +69,16 @@ Environment for every child: `PI_CODING_AGENT_DIR=<instance>/operator-pi`,
 matching OVRCR binary, cwd `<instance>/operator-workdir`, and the ordinary tool
 environment. Inherited OVRCR reporting, hook and delegation authority,
 `OVRCR_PI_ENTRY`, `OVRCR_CLAUDE_ARTIFACTS`, `BASH_ENV`, `ENV`, `PI_SESSION_*`,
-`PI_CODING_AGENT_SESSION*` and provider credential variables from pi's
-environment-variable table are removed.
+`PI_CODING_AGENT_SESSION*` and provider credential variables (including
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`,
+`DEEPSEEK_API_KEY`, etc.) from pi's environment-variable table are removed.
+
+Non-interactive credential commands (`ovrcr operator auth set/status/remove`)
+manage `<instance>/operator-pi/auth.json` directly on disk without starting a
+Server or exposing secrets over IPC: writes verify UID ownership, non-symlink
+`O_NOFOLLOW` paths and `0o077` mode masks, preserve unrelated provider objects,
+write atomically via `materialize_private_file` (`0600`), and verify configured
+providers via bounded `pi auth check --provider <p> --json`.
 
 ## Launch commands
 
@@ -489,7 +499,10 @@ validated, deduplicated entries. An empty native list prints no invented
 defaults and points at `ovrcr operator setup`.
 
 `operator.model` is one optional `provider/model` string in the shared settings
-document. Empty/unset uses the dedicated profile default captured at worker
+document, paired with `operator.provider_models` (a `BTreeMap<String, String>`
+remembering the last-used model ID per canonical provider for `/provider`
+quick-switching; wire protocol 92 → 93 adds `OperatorSettings.provider_models`).
+Empty/unset uses the dedicated profile default captured at worker
 startup; an explicit value overrides it and is captured per accepted Submit,
 including warm turns. The legacy `operator.provider`, `operator.chat_gpt_model`
 and `operator.grok_model`
