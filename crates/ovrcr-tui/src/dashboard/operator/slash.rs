@@ -6,6 +6,7 @@ use ovrcr_protocol::{OperatorReasoning, OperatorThinkingLevel};
 pub(super) enum SlashCommandKind {
     Copy,
     Thinking,
+    Provider,
     Model,
     Skills,
     New,
@@ -39,10 +40,17 @@ pub(super) const COMMANDS: &[SlashCommandSpec] = &[
         takes_args: true,
     },
     SlashCommandSpec {
+        kind: SlashCommandKind::Provider,
+        name: "provider",
+        usage: "/provider [name]",
+        description: "Switch or browse Operator providers",
+        takes_args: true,
+    },
+    SlashCommandSpec {
         kind: SlashCommandKind::Model,
         name: "model",
-        usage: "/model [provider/id | default]",
-        description: "Choose or set Operator model",
+        usage: "/model [query | default]",
+        description: "Choose or switch Operator model",
         takes_args: true,
     },
     SlashCommandSpec {

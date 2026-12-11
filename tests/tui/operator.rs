@@ -4915,6 +4915,11 @@ fn slash_model_opens_searchable_picker_switches_default_and_exact_and_routes_qui
             name: Some("Claude Sonnet 4.6".into()),
         },
         OperatorModelCatalogEntry {
+            provider: "anthropic".into(),
+            id: "claude-opus-4-6".into(),
+            name: Some("Claude Opus 4.6".into()),
+        },
+        OperatorModelCatalogEntry {
             provider: "openai".into(),
             id: "gpt-5.4".into(),
             name: None,
@@ -4926,29 +4931,29 @@ fn slash_model_opens_searchable_picker_switches_default_and_exact_and_routes_qui
         },
     ];
 
-    // 1. `/` menu includes `/model [provider/id | default]`, filters on `/MO`, Tab-completes `/model `,
+    // 1. `/` menu includes `/model [query | default]`, filters on `/MO`, Tab-completes `/model `,
     //    and Enter in `/` menu triggers `OperatorRequest::Models`.
     let mut d = dashboard_fixture();
     open_and_settle(&mut d, reasoning_summary(true)); // running turn (`true`) proves mid-turn switching works
     d.key(KeyCode::Char('/'));
     let menu_screen = draw_text(&mut d, 140, 30);
     assert!(
-        menu_screen.contains("/model [provider/id | default]")
-            && menu_screen.contains("Choose or set Operator model"),
+        menu_screen.contains("/model [query | default]")
+            && menu_screen.contains("Choose or switch Operator model"),
         "expected `/model` in `/` popup:\n{menu_screen}"
     );
     d.key(KeyCode::Char('M'));
     d.key(KeyCode::Char('O'));
     let mo_screen = draw_text(&mut d, 140, 30);
     assert!(
-        mo_screen.contains("Choose or set Operator model")
+        mo_screen.contains("Choose or switch Operator model")
             && !mo_screen.contains("Copy latest assistant reply Markdown"),
         "case-insensitive `/MO` filter should isolate `/model`:\n{mo_screen}"
     );
     d.key(KeyCode::Tab);
     let after_tab = draw_text(&mut d, 140, 30);
     assert!(
-        after_tab.contains("> /model ▏") && !after_tab.contains("Choose or set Operator model"),
+        after_tab.contains("> /model ▏") && !after_tab.contains("Choose or switch Operator model"),
         "Tab completes `/model ` with trailing space and dismisses menu:\n{after_tab}"
     );
 
@@ -5040,6 +5045,14 @@ fn slash_model_opens_searchable_picker_switches_default_and_exact_and_routes_qui
         )),
         "Enter on filtered catalog model writes SetSetting mid-turn: {out:?}"
     );
+    assert!(
+        out.iter().any(|m| matches!(
+            &m.request,
+            Request::SetSetting { path, value: Some(v) }
+                if path == "operator.provider_models.openrouter" && v == "\"vendor/sub/id\""
+        )),
+        "Enter on filtered catalog model remembers per-provider model: {out:?}"
+    );
 
     // Install updated Settings snapshot and verify `/model` marks `openrouter/vendor/sub/id` active (`✓`),
     // and Esc closes only the picker while staying inside full Operator.
@@ -5115,17 +5128,54 @@ fn slash_model_opens_searchable_picker_switches_default_and_exact_and_routes_qui
         "Quick closes after exact `/model <provider/id>`:\n{quick_exact_screen}"
     );
 
-    // 5. Cold `Ctrl-o` `/model sonnet` (non-exact query) transitions into full Operator with
-    //    `ModelPicker` pre-filtered by `sonnet`, and empty catalog / zero-match queries surface clear notices.
+    // 5. Cold `Ctrl-o` unambiguous `/model sonnet` switches directly and closes Quick, while ambiguous
+    //    `/model claude` transitions into full Operator with `ModelPicker` pre-filtered by `claude`,
+    //    and empty catalog / zero-match queries surface clear notices.
+    let mut quick_unique = dashboard_fixture();
+    quick_unique.ctrl('o');
+    quick_unique.event_action(Event::Paste("/model sonnet".into()));
+    quick_unique.key(KeyCode::Enter);
+    let models_req = quick_unique
+        .drain_outbox()
+        .into_iter()
+        .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
+        .expect("Quick `/model sonnet` queries catalog");
+    let out = respond(
+        &mut quick_unique,
+        models_req.request_id,
+        OperatorResponse::Models(catalog.clone()),
+    );
+    assert!(
+        out.iter().any(|m| matches!(
+            &m.request,
+            Request::SetSetting { path, value: Some(v) }
+                if path == "operator.model" && v == "\"anthropic/claude-sonnet-4-6\""
+        )),
+        "unambiguous Quick `/model sonnet` writes operator.model immediately: {out:?}"
+    );
+    assert!(
+        out.iter().any(|m| matches!(
+            &m.request,
+            Request::SetSetting { path, value: Some(v) }
+                if path == "operator.provider_models.anthropic" && v == "\"claude-sonnet-4-6\""
+        )),
+        "unambiguous Quick `/model sonnet` persists provider_models.anthropic: {out:?}"
+    );
+    assert!(
+        !out.iter()
+            .any(|m| matches!(m.request, Request::Operator(OperatorRequest::Open))),
+        "unambiguous Quick `/model sonnet` closes Quick without opening full Operator: {out:?}"
+    );
+
     let mut quick_partial = dashboard_fixture();
     quick_partial.ctrl('o');
-    quick_partial.event_action(Event::Paste("/model sonnet".into()));
+    quick_partial.event_action(Event::Paste("/model claude".into()));
     quick_partial.key(KeyCode::Enter);
     let models_req = quick_partial
         .drain_outbox()
         .into_iter()
         .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
-        .expect("Quick `/model sonnet` queries catalog");
+        .expect("Quick `/model claude` queries catalog");
     let out = respond(
         &mut quick_partial,
         models_req.request_id,
@@ -5134,7 +5184,7 @@ fn slash_model_opens_searchable_picker_switches_default_and_exact_and_routes_qui
     let open_req = out
         .iter()
         .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Open)))
-        .expect("non-exact Quick `/model <query>` transitions into full Operator");
+        .expect("ambiguous Quick `/model claude` transitions into full Operator");
     let out = respond(
         &mut quick_partial,
         open_req.request_id,
@@ -5149,10 +5199,11 @@ fn slash_model_opens_searchable_picker_switches_default_and_exact_and_routes_qui
     let prefiltered_screen = draw_text(&mut quick_partial, 140, 35);
     assert!(
         !prefiltered_screen.contains("Quick message · Ctrl-o")
-            && prefiltered_screen.contains("Filter: sonnet▏")
+            && prefiltered_screen.contains("Filter: claude▏")
             && prefiltered_screen.contains("anthropic/claude-sonnet-4-6 · Claude Sonnet 4.6")
+            && prefiltered_screen.contains("anthropic/claude-opus-4-6 · Claude Opus 4.6")
             && !prefiltered_screen.contains("openai/gpt-5.4"),
-        "Quick partial `/model sonnet` opens full Operator with pre-filtered ModelPicker:\n{prefiltered_screen}"
+        "Quick ambiguous `/model claude` opens full Operator with pre-filtered ModelPicker:\n{prefiltered_screen}"
     );
 
     // Empty dedicated profile catalog surfaces a clear `ovrcr operator setup` notice.
@@ -5186,6 +5237,7 @@ fn slash_compact_menu_completion_and_empty_or_busy_refusal() {
     for entry in [
         "/copy",
         "/thinking",
+        "/provider",
         "/model",
         "/new",
         "/session",
@@ -6729,5 +6781,360 @@ fn review_fixes_copy_completed_only_tree_ctrl_u_keymap_and_copy_notice_clear() {
     assert!(
         running_copy_screen.contains("No assistant reply to copy yet."),
         "streaming Running turn must not copy partial text:\n{running_copy_screen}"
+    );
+}
+
+#[test]
+fn slash_provider_picker_aliases_remembered_models_drill_in_and_unconfigured_hints() {
+    use ovrcr_protocol::OperatorModelCatalogEntry;
+    use std::collections::BTreeMap;
+
+    let catalog = vec![
+        OperatorModelCatalogEntry {
+            provider: "google".into(),
+            id: "gemini-2.5-pro".into(),
+            name: Some("Gemini 2.5 Pro".into()),
+        },
+        OperatorModelCatalogEntry {
+            provider: "google".into(),
+            id: "gemini-2.5-flash".into(),
+            name: Some("Gemini 2.5 Flash".into()),
+        },
+        OperatorModelCatalogEntry {
+            provider: "openai".into(),
+            id: "gpt-5.4".into(),
+            name: None,
+        },
+    ];
+
+    let mut provider_models = BTreeMap::new();
+    provider_models.insert("google".into(), "gemini-2.5-pro".into());
+
+    let mut d = dashboard_fixture();
+    d.install_settings(ovrcr::tui::Settings {
+        operator: ovrcr_protocol::OperatorSettings {
+            model: Some("openai/gpt-5.4".into()),
+            provider_models,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    open_and_settle(&mut d, with_model(summary()));
+
+    // 1. `/provider` opens ProviderPicker showing active provider first, remembered model,
+    //    model counts, and unconfigured first-class providers with `ovrcr operator auth set`.
+    d.event_action(Event::Paste("/provider".into()));
+    d.key(KeyCode::Enter);
+    let models_req = d
+        .drain_outbox()
+        .into_iter()
+        .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
+        .expect("`/provider` requests catalog");
+    respond(
+        &mut d,
+        models_req.request_id,
+        OperatorResponse::Models(catalog.clone()),
+    );
+    let picker_screen = draw_text(&mut d, 140, 35);
+    assert!(
+        picker_screen.contains("Operator provider · openai")
+            && picker_screen.contains("✓ openai · OpenAI · 1 model")
+            && picker_screen.contains("google · Gemini API · 2 models · gemini-2.5-pro")
+            && picker_screen.contains("anthropic · Claude API · ovrcr operator auth set anthropic")
+            && picker_screen.contains("deepseek · DeepSeek · ovrcr operator auth set deepseek"),
+        "expected configured and unconfigured providers in ProviderPicker:\n{picker_screen}"
+    );
+    let openai_row = picker_screen
+        .lines()
+        .position(|line| line.contains("✓ openai"))
+        .unwrap();
+    let google_row = picker_screen
+        .lines()
+        .position(|line| line.contains("google · Gemini API"))
+        .unwrap();
+    let anthropic_row = picker_screen
+        .lines()
+        .position(|line| line.contains("anthropic · Claude API"))
+        .unwrap();
+    assert!(
+        openai_row < google_row && google_row < anthropic_row,
+        "expected active provider before other configured providers before unconfigured ones:\n{picker_screen}"
+    );
+
+    // 2. Filtering to an unconfigured provider (`claude` -> `anthropic`) and pressing Enter
+    //    surfaces the `ovrcr operator auth set anthropic` setup hint cleanly.
+    d.event_action(Event::Paste("claude".into()));
+    d.key(KeyCode::Enter);
+    let unconfigured_screen = draw_text(&mut d, 140, 35);
+    assert!(
+        unconfigured_screen.contains("anthropic is not configured")
+            && unconfigured_screen.contains("ovrcr operator auth set anthropic"),
+        "expected actionable auth hint for unconfigured first-class provider:\n{unconfigured_screen}"
+    );
+
+    // 3. `Right` or `Tab` on a configured provider in ProviderPicker drills into ModelPicker
+    //    pre-filtered to `{provider}/` even when a remembered model exists.
+    d.event_action(Event::Paste("/provider".into()));
+    d.key(KeyCode::Enter);
+    let models_req = d
+        .drain_outbox()
+        .into_iter()
+        .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
+        .expect("reopen ProviderPicker");
+    respond(
+        &mut d,
+        models_req.request_id,
+        OperatorResponse::Models(catalog.clone()),
+    );
+    d.key(KeyCode::Down); // select `google`
+    d.key(KeyCode::Right);
+    let drill_screen = draw_text(&mut d, 140, 35);
+    assert!(
+        drill_screen.contains("Filter: google/▏")
+            && drill_screen.contains("google/gemini-2.5-pro")
+            && drill_screen.contains("google/gemini-2.5-flash")
+            && !drill_screen.contains("  openai/gpt-5.4")
+            && !drill_screen.contains("── openai"),
+        "Right should drill from ProviderPicker into google/ ModelPicker:\n{drill_screen}"
+    );
+    d.key(KeyCode::Esc);
+
+    // 4. `Enter` on `google` in ProviderPicker switches immediately to remembered `gemini-2.5-pro`.
+    d.event_action(Event::Paste("/provider".into()));
+    d.key(KeyCode::Enter);
+    let models_req = d
+        .drain_outbox()
+        .into_iter()
+        .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
+        .expect("reopen ProviderPicker");
+    respond(
+        &mut d,
+        models_req.request_id,
+        OperatorResponse::Models(catalog.clone()),
+    );
+    d.key(KeyCode::Down); // select `google`
+    d.key(KeyCode::Enter);
+    let out = d.drain_outbox();
+    assert!(
+        out.iter().any(|m| matches!(
+            &m.request,
+            Request::SetSetting { path, value: Some(v) }
+                if path == "operator.model" && v == "\"google/gemini-2.5-pro\""
+        )),
+        "Enter on provider with remembered model should switch immediately: {out:?}"
+    );
+    assert!(
+        out.iter().any(|m| matches!(
+            &m.request,
+            Request::SetSetting { path, value: Some(v) }
+                if path == "operator.provider_models.google" && v == "\"gemini-2.5-pro\""
+        )),
+        "should persist remembered provider model: {out:?}"
+    );
+
+    // 5. Cold `Ctrl-o` Quick `/provider gemini` uses alias + remembered model to switch directly
+    //    without opening full Operator; `/provider claude` (unconfigured) surfaces setup hint in Quick.
+    let mut quick = dashboard_fixture();
+    let mut quick_remembered = BTreeMap::new();
+    quick_remembered.insert("google".into(), "gemini-2.5-pro".into());
+    quick.install_settings(ovrcr::tui::Settings {
+        operator: ovrcr_protocol::OperatorSettings {
+            provider_models: quick_remembered,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    quick.ctrl('o');
+    quick.event_action(Event::Paste("/provider gemini".into()));
+    quick.key(KeyCode::Enter);
+    let models_req = quick
+        .drain_outbox()
+        .into_iter()
+        .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
+        .expect("Quick `/provider gemini` queries catalog");
+    let out = respond(
+        &mut quick,
+        models_req.request_id,
+        OperatorResponse::Models(catalog.clone()),
+    );
+    assert!(
+        out.iter().any(|m| matches!(
+            &m.request,
+            Request::SetSetting { path, value: Some(v) }
+                if path == "operator.model" && v == "\"google/gemini-2.5-pro\""
+        )),
+        "Quick `/provider gemini` switches to remembered model: {out:?}"
+    );
+    assert!(
+        !out.iter()
+            .any(|m| matches!(m.request, Request::Operator(OperatorRequest::Open))),
+        "Quick `/provider gemini` closes Quick without opening full Operator: {out:?}"
+    );
+
+    quick.ctrl('o');
+    quick.event_action(Event::Paste("/provider claude".into()));
+    quick.key(KeyCode::Enter);
+    let models_req = quick
+        .drain_outbox()
+        .into_iter()
+        .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
+        .expect("Quick `/provider claude` queries catalog");
+    respond(
+        &mut quick,
+        models_req.request_id,
+        OperatorResponse::Models(catalog.clone()),
+    );
+    let quick_unconfigured = draw_text(&mut quick, 140, 30);
+    assert!(
+        quick_unconfigured.contains("anthropic is not configured")
+            && quick_unconfigured.contains("ovrcr operator auth set anthropic"),
+        "Quick unconfigured `/provider claude` should show auth set hint:\n{quick_unconfigured}"
+    );
+
+    // 6. Multi-model provider with no remembered model opens ModelPicker filtered to `{provider}/`.
+    let mut no_remember = dashboard_fixture();
+    open_and_settle(&mut no_remember, summary());
+    no_remember.event_action(Event::Paste("/provider gemini".into()));
+    no_remember.key(KeyCode::Enter);
+    let models_req = no_remember
+        .drain_outbox()
+        .into_iter()
+        .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
+        .expect("`/provider gemini` without remembered model requests catalog");
+    respond(
+        &mut no_remember,
+        models_req.request_id,
+        OperatorResponse::Models(catalog),
+    );
+    let filtered_models = draw_text(&mut no_remember, 140, 35);
+    assert!(
+        filtered_models.contains("Filter: google/▏")
+            && filtered_models.contains("google/gemini-2.5-pro")
+            && filtered_models.contains("google/gemini-2.5-flash")
+            && !filtered_models.contains("openai/gpt-5.4"),
+        "expected ModelPicker filtered to google/ when no remembered model exists:\n{filtered_models}"
+    );
+}
+
+#[test]
+fn grouped_model_picker_headers_aliases_and_ctrl_p_hotkey() {
+    use ovrcr_protocol::OperatorModelCatalogEntry;
+
+    let catalog = vec![
+        OperatorModelCatalogEntry {
+            provider: "anthropic".into(),
+            id: "claude-sonnet-4-6".into(),
+            name: Some("Claude Sonnet 4.6".into()),
+        },
+        OperatorModelCatalogEntry {
+            provider: "google".into(),
+            id: "gemini-2.5-pro".into(),
+            name: Some("Gemini 2.5 Pro".into()),
+        },
+        OperatorModelCatalogEntry {
+            provider: "openai".into(),
+            id: "gpt-5.4".into(),
+            name: Some("GPT 5.4".into()),
+        },
+    ];
+
+    let mut d = dashboard_fixture();
+    d.install_settings(ovrcr::tui::Settings {
+        operator: ovrcr_protocol::OperatorSettings {
+            model: Some("openai/gpt-5.4".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    open_and_settle(&mut d, with_model(summary()));
+
+    // `[Commands]` palette advertises `Ctrl-p  Model` and `Ctrl-p` opens ModelPicker from composer & feed focus.
+    let initial = draw_text(&mut d, 140, 30);
+    let cmds_col = initial
+        .lines()
+        .next()
+        .unwrap()
+        .find("[Commands]")
+        .expect("Commands control") as u16;
+    d.event_action(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: cmds_col + 1,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    d.drain_outbox();
+    d.event_action(Event::Paste("model".into()));
+    let cmd_screen = draw_text(&mut d, 140, 30);
+    assert!(
+        cmd_screen.contains("Operator: Model") && cmd_screen.contains("Ctrl-p"),
+        "expected Operator: Model (Ctrl-p) in Commands palette:\n{cmd_screen}"
+    );
+    d.key(KeyCode::Esc);
+
+    d.ctrl('p');
+    let models_req = d
+        .drain_outbox()
+        .into_iter()
+        .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
+        .expect("Ctrl-p requests model catalog");
+    respond(
+        &mut d,
+        models_req.request_id,
+        OperatorResponse::Models(catalog.clone()),
+    );
+    let grouped_screen = draw_text(&mut d, 140, 35);
+    assert!(
+        grouped_screen.contains("── openai (OpenAI)")
+            && grouped_screen.contains("── anthropic (Claude API)")
+            && grouped_screen.contains("── google (Gemini API)")
+            && grouped_screen.contains("Harness default (Pi profile default)"),
+        "expected provider group headers and Harness default:\n{grouped_screen}"
+    );
+    let openai_hdr = grouped_screen
+        .lines()
+        .position(|line| line.contains("── openai"))
+        .unwrap();
+    let anthropic_hdr = grouped_screen
+        .lines()
+        .position(|line| line.contains("── anthropic"))
+        .unwrap();
+    let google_hdr = grouped_screen
+        .lines()
+        .position(|line| line.contains("── google"))
+        .unwrap();
+    assert!(
+        openai_hdr < anthropic_hdr && anthropic_hdr < google_hdr,
+        "expected active provider (openai) first, then anthropic, then google:\n{grouped_screen}"
+    );
+
+    // Multi-token + alias filter inside ModelPicker: `claude sonnet` isolates anthropic/claude-sonnet-4-6.
+    d.event_action(Event::Paste("claude sonnet".into()));
+    let filtered = draw_text(&mut d, 140, 35);
+    assert!(
+        filtered.contains("anthropic/claude-sonnet-4-6")
+            && !filtered.contains("google/gemini-2.5-pro")
+            && !filtered.contains("  openai/gpt-5.4")
+            && !filtered.contains("── openai"),
+        "expected multi-token alias filter to isolate claude-sonnet-4-6:\n{filtered}"
+    );
+    d.key(KeyCode::Esc);
+
+    // Feed focus (`Tab`) also supports `Ctrl-p` to open ModelPicker.
+    d.key(KeyCode::Tab);
+    d.ctrl('p');
+    let models_req = d
+        .drain_outbox()
+        .into_iter()
+        .find(|m| matches!(m.request, Request::Operator(OperatorRequest::Models)))
+        .expect("Ctrl-p in transcript focus requests model catalog");
+    respond(
+        &mut d,
+        models_req.request_id,
+        OperatorResponse::Models(catalog),
+    );
+    let reopened = draw_text(&mut d, 140, 35);
+    assert!(
+        reopened.contains("Operator model · openai/gpt-5.4"),
+        "Ctrl-p in transcript focus must open ModelPicker:\n{reopened}"
     );
 }

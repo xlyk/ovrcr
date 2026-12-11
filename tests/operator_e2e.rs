@@ -2025,14 +2025,15 @@ fn dashboard_slash_commands_menu_copy_and_thinking_work_end_to_end() {
     );
     ui.dashboard.key(KeyCode::Esc);
 
-    // 2. Full Operator `/` menu shows all 7 registered commands (`/copy`, `/thinking`, `/model`, `/new`, `/session`, `/compact`, `/tree`) and
+    // 2. Full Operator `/` menu shows registered commands (`/copy`, `/thinking`, `/provider`, `/model`, `/new`, `/session`, `/compact`, `/tree`) and
     //    dismisses cleanly on `Esc` without leaving Operator.
     ui.dashboard.event_action(Event::Paste("/".into()));
     let menu_screen = ui.render();
     assert!(
         menu_screen.contains("/copy")
             && menu_screen.contains("/thinking [level]")
-            && menu_screen.contains("/model [provider/id | default]")
+            && menu_screen.contains("/provider [name]")
+            && menu_screen.contains("/model [query | default]")
             && menu_screen.contains("/new")
             && menu_screen.contains("/session")
             && menu_screen.contains("/compact [instructions]")
@@ -2365,6 +2366,7 @@ fn dashboard_slash_model_picker_and_switching_work_end_to_end() {
         .models(vec![
             ("fixture", "default", "Fixture Default"),
             ("anthropic", "claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            ("anthropic", "claude-sonnet-4-5", "Claude Sonnet 4.5"),
             ("openrouter", "vendor/sub/id", "Nested Router Model"),
         ])
         .prompt_steps(vec![

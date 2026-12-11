@@ -188,6 +188,11 @@ pub(super) enum Command {
 pub(super) enum OperatorCommand {
     /// Sign in, choose and remove the dedicated Pi account in native Pi.
     Setup,
+    /// Manage API keys and credentials in the dedicated Pi profile.
+    Auth {
+        #[command(subcommand)]
+        command: OperatorAuthCommand,
+    },
     /// List the models available in the dedicated Pi profile.
     Models,
     #[command(hide = true)]
@@ -198,6 +203,31 @@ pub(super) enum OperatorCommand {
         session: u64,
         #[arg(long)]
         run: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum OperatorAuthCommand {
+    /// Save an API key or secret-manager command in the dedicated Pi profile.
+    Set {
+        /// Provider name or alias (e.g. anthropic/claude, google/gemini, openai, deepseek).
+        provider: String,
+        /// Read the API key from an environment variable (defaults to the provider's standard variable).
+        #[arg(long, value_name = "VAR", num_args = 0..=1, default_missing_value = "")]
+        from_env: Option<String>,
+        /// Store a secret-manager command (saved as `!<command>`, e.g. `op read ...`).
+        #[arg(long, value_name = "CMD", conflicts_with = "from_env")]
+        command: Option<String>,
+        /// Overwrite an existing credential for this provider.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show configured providers in the dedicated Pi profile (never prints secrets).
+    Status,
+    /// Remove a stored provider credential from the dedicated Pi profile.
+    Remove {
+        /// Provider name or alias to remove.
+        provider: String,
     },
 }
 

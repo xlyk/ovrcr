@@ -844,6 +844,7 @@ impl Dashboard {
         }
         self.draw_operator_slash_menu(frame, &layout);
         self.draw_operator_reasoning_picker(frame);
+        self.draw_operator_provider_picker(frame);
         self.draw_operator_model_picker(frame);
         self.draw_operator_skills(frame);
         self.draw_operator_session_modal(frame);
@@ -1203,6 +1204,138 @@ impl Dashboard {
         );
     }
 
+    fn draw_operator_provider_picker(&self, frame: &mut Frame<'_>) {
+        let Some(picker) = self.operator.provider_picker() else {
+            return;
+        };
+        let outer = frame.area();
+        if outer.width < 20 || outer.height < 6 {
+            return;
+        }
+        let width = outer.width.min(72);
+        let inner_width = usize::from(width.saturating_sub(2));
+        let active_provider = self
+            .settings
+            .operator
+            .model
+            .as_deref()
+            .and_then(|m| m.split_once('/').map(|(p, _)| p));
+        let title_status = active_provider.unwrap_or("Harness default");
+
+        let pos = picker.cursor.position(&picker.query);
+        let before = display_text(&picker.query[..pos]);
+        let after = display_text(&picker.query[pos..]);
+        let filter_prefix = "Filter: ";
+        let filter_room = inner_width.saturating_sub(filter_prefix.width() + 1);
+        let filter_text = format!("{before}▏{after}");
+        let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
+            Span::styled(
+                filter_prefix,
+                Style::default().fg(MAUVE()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                clip_text(&filter_text, filter_room.max(1)),
+                Style::default().fg(TEXT()),
+            ),
+        ])];
+
+        let filtered = picker.filtered_rows();
+        let selected = picker.selected.min(filtered.len().saturating_sub(1));
+        let max_list_rows = usize::from(outer.height.saturating_sub(6)).clamp(1, 12);
+
+        if filtered.is_empty() {
+            let empty_msg = format!(
+                "No Operator providers match \"{}\".",
+                display_text(picker.query.trim())
+            );
+            lines.extend(wrapped_lines(
+                vec![Line::styled(empty_msg, Style::default().fg(PEACH()))],
+                width.saturating_sub(2),
+            ));
+        } else {
+            let start = selected.saturating_add(1).saturating_sub(max_list_rows);
+            for (index, &row_idx) in filtered.iter().enumerate().skip(start).take(max_list_rows) {
+                let row = &picker.rows[row_idx];
+                let tick = if active_provider == Some(row.provider.as_str()) {
+                    "✓"
+                } else {
+                    " "
+                };
+                let label_suffix = row
+                    .display_label
+                    .map_or_else(String::new, |label| format!(" · {label}"));
+                let body = if row.configured {
+                    let noun = if row.model_count == 1 {
+                        "model"
+                    } else {
+                        "models"
+                    };
+                    let remembered = row
+                        .remembered_model
+                        .as_deref()
+                        .map_or_else(String::new, |id| format!(" · {}", display_text(id)));
+                    format!(
+                        "{tick} {}{} · {} {noun}{remembered}",
+                        display_text(&row.provider),
+                        label_suffix,
+                        row.model_count
+                    )
+                } else {
+                    format!(
+                        "  {}{} · ovrcr operator auth set {}",
+                        display_text(&row.provider),
+                        label_suffix,
+                        display_text(&row.provider)
+                    )
+                };
+                let row_text = clip_text(&body, inner_width);
+                let pad = inner_width.saturating_sub(row_text.width());
+                let style = if index == selected {
+                    Style::default().fg(TEXT()).bg(SURFACE2())
+                } else if row.configured {
+                    Style::default().fg(TEXT())
+                } else {
+                    Style::default().fg(SUBTEXT())
+                };
+                lines.push(Line::raw(format!("{row_text}{}", " ".repeat(pad))).style(style));
+            }
+        }
+
+        for line in super::super::keymap::operator_overlay_footer_lines(
+            self,
+            usize::from(width.saturating_sub(2)),
+        ) {
+            lines.push(Line::raw(line).style(Style::default().fg(MAUVE())));
+        }
+        let height = (lines.len() as u16 + 2).min(outer.height);
+        let area = Rect::new(
+            outer.x + (outer.width - width) / 2,
+            outer.y + (outer.height - height) / 2,
+            width,
+            height,
+        );
+        frame.render_widget(Clear, area);
+        let title_room = usize::from(width.saturating_sub(25)).max(8);
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(
+                        " Operator provider · {} ",
+                        clip_text(&display_text(title_status), title_room)
+                    ))
+                    .style(Style::default().fg(TEXT()).bg(BASE()))
+                    .border_style(Style::default().fg(MAUVE())),
+            ),
+            area,
+        );
+        if area.height >= 3 && area.width >= 12 {
+            let cursor_col = (filter_prefix.width() + before.width())
+                .min(usize::from(area.width.saturating_sub(3))) as u16;
+            frame.set_cursor_position((area.x + 1 + cursor_col, area.y + 1));
+        }
+    }
+
     fn draw_operator_model_picker(&self, frame: &mut Frame<'_>) {
         let Some(picker) = self.operator.model_picker() else {
             return;
@@ -1233,7 +1366,7 @@ impl Dashboard {
             ),
         ])];
 
-        let filtered = picker.filtered_choices();
+        let (filtered, visual_rows, selected_visual) = picker.visual_rows();
         let selected = picker.selected.min(filtered.len().saturating_sub(1));
         let max_list_rows = usize::from(outer.height.saturating_sub(6)).clamp(1, 12);
 
@@ -1251,41 +1384,68 @@ impl Dashboard {
                 width.saturating_sub(2),
             ));
         } else {
-            let start = selected.saturating_add(1).saturating_sub(max_list_rows);
-            for (index, choice) in filtered
-                .iter()
-                .copied()
-                .enumerate()
-                .skip(start)
-                .take(max_list_rows)
+            let mut start = selected_visual
+                .saturating_add(1)
+                .saturating_sub(max_list_rows);
+            if start == selected_visual
+                && selected_visual > 0
+                && max_list_rows >= 2
+                && matches!(
+                    visual_rows[selected_visual - 1],
+                    ModelPickerRow::Header { .. }
+                )
             {
-                let tick = if picker.choice_is_active(choice, active) {
-                    "✓"
-                } else {
-                    " "
-                };
-                let label = match choice {
-                    ModelChoice::HarnessDefault => "Harness default (Pi profile default)".into(),
-                    ModelChoice::Catalog(idx) => {
-                        let entry = &picker.entries[idx];
-                        let full = display_text(&entry.full_id());
-                        match entry.name.as_deref() {
-                            Some(name) if !name.is_empty() && name != entry.id => {
-                                format!("{full} · {}", display_text(name))
-                            }
-                            _ => full,
-                        }
+                start -= 1;
+            }
+            for row in visual_rows.iter().skip(start).take(max_list_rows) {
+                match *row {
+                    ModelPickerRow::Header { provider, label } => {
+                        let header = match label {
+                            Some(label) => format!(" ── {} ({label}) ", display_text(provider)),
+                            None => format!(" ── {} ", display_text(provider)),
+                        };
+                        let row_text = clip_text(&header, inner_width);
+                        let pad = inner_width.saturating_sub(row_text.width());
+                        lines
+                            .push(Line::raw(format!("{row_text}{}", " ".repeat(pad))).style(
+                                Style::default().fg(SUBTEXT()).add_modifier(Modifier::BOLD),
+                            ));
                     }
-                };
-                let row_text = clip_text(&format!("{tick} {label}"), inner_width);
-                let pad = inner_width.saturating_sub(row_text.width());
-                lines.push(Line::raw(format!("{row_text}{}", " ".repeat(pad))).style(
-                    if index == selected {
-                        Style::default().fg(TEXT()).bg(SURFACE2())
-                    } else {
-                        Style::default().fg(TEXT())
-                    },
-                ));
+                    ModelPickerRow::Choice {
+                        choice_index,
+                        choice,
+                    } => {
+                        let tick = if picker.choice_is_active(choice, active) {
+                            "✓"
+                        } else {
+                            " "
+                        };
+                        let label = match choice {
+                            ModelChoice::HarnessDefault => {
+                                "Harness default (Pi profile default)".into()
+                            }
+                            ModelChoice::Catalog(idx) => {
+                                let entry = &picker.entries[idx];
+                                let full = display_text(&entry.full_id());
+                                match entry.name.as_deref() {
+                                    Some(name) if !name.is_empty() && name != entry.id => {
+                                        format!("{full} · {}", display_text(name))
+                                    }
+                                    _ => full,
+                                }
+                            }
+                        };
+                        let row_text = clip_text(&format!("{tick} {label}"), inner_width);
+                        let pad = inner_width.saturating_sub(row_text.width());
+                        lines.push(Line::raw(format!("{row_text}{}", " ".repeat(pad))).style(
+                            if choice_index == selected {
+                                Style::default().fg(TEXT()).bg(SURFACE2())
+                            } else {
+                                Style::default().fg(TEXT())
+                            },
+                        ));
+                    }
+                }
             }
             if picker.entries.is_empty() {
                 lines.extend(wrapped_lines(

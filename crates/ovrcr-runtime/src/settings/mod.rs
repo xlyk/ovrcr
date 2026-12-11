@@ -503,6 +503,33 @@ impl Loader<'_> {
                     );
                 }
             }
+            if let Some(provider_models) = self.take_table::<String>(
+                &mut operator,
+                "operator.provider_models",
+                "a model identifier",
+            ) {
+                let was_empty = provider_models.is_empty();
+                let mut accepted = BTreeMap::new();
+                for (provider, model_id) in provider_models {
+                    let key = dotted_child("operator.provider_models", &provider);
+                    if let Err(err) = ovrcr_protocol::validate_operator_provider_key(&provider) {
+                        self.finding(&key, format!("{err}; expected a model identifier"));
+                        continue;
+                    }
+                    if ovrcr_protocol::validate_operator_model_id(&model_id).is_err() {
+                        self.finding(&key, "expected a model identifier".into());
+                        continue;
+                    }
+                    accepted.insert(provider, model_id);
+                }
+                if was_empty || !accepted.is_empty() {
+                    self.accept(
+                        "operator.provider_models",
+                        &mut settings.operator.provider_models,
+                        accepted,
+                    );
+                }
+            }
             self.unknown(operator, "operator.");
         }
         if let Some(mut resources) = self.take::<toml::Table>(table, "resources") {
@@ -1020,6 +1047,7 @@ sidebar = true
 
 [operator]
 model = "openai/chat-model"
+provider_models = { anthropic = "claude-sonnet-4-5" }
 thinking_level = "low"
 sidebar = true
 
@@ -1260,6 +1288,7 @@ login = "owner@example.com"
                 "cursor_cloud_accounts",
                 "launch_choices",
                 "operator.model",
+                "operator.provider_models",
                 "operator.thinking_level",
                 "operator.sidebar",
                 "delegation.progress_deadline_ms",
@@ -1679,5 +1708,60 @@ mod operator_tests {
         );
         assert!(set(&document, "operator.model", Some("' '")).is_err());
         assert!(set(&document, "operator.api_key", Some("'forbidden'")).is_err());
+
+        set(
+            &document,
+            "operator.provider_models.anthropic",
+            Some("'claude-sonnet-4-5'"),
+        )
+        .unwrap();
+        set(
+            &document,
+            "operator.provider_models.google",
+            Some("'gemini-2.5-pro'"),
+        )
+        .unwrap();
+        let loaded = load_document(root.path(), &document);
+        assert!(loaded.findings.is_empty(), "{:?}", loaded.findings);
+        assert_eq!(
+            loaded
+                .settings
+                .operator
+                .provider_models
+                .get("anthropic")
+                .map(String::as_str),
+            Some("claude-sonnet-4-5")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .operator
+                .provider_models
+                .get("google")
+                .map(String::as_str),
+            Some("gemini-2.5-pro")
+        );
+        assert!(
+            set(&document, "operator.provider_models.anthropic", Some("' '")).is_err(),
+            "whitespace-only model id must be refused"
+        );
+        set(&document, "operator.provider_models.anthropic", None).unwrap();
+        let after_reset = load_document(root.path(), &document);
+        assert!(
+            !after_reset
+                .settings
+                .operator
+                .provider_models
+                .contains_key("anthropic")
+        );
+        assert_eq!(
+            after_reset
+                .settings
+                .operator
+                .provider_models
+                .get("google")
+                .map(String::as_str),
+            Some("gemini-2.5-pro")
+        );
     }
 }

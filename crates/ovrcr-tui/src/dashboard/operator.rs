@@ -14,12 +14,14 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ovrcr_protocol::{
-    ClientMessage, MAX_OPERATOR_TEXT_BYTES, OperatorBranchSummaryRequest, OperatorContext,
-    OperatorConversationId as Id, OperatorConversationSummary as Summary, OperatorHistory,
-    OperatorMessage, OperatorMessageContent, OperatorModelCatalogEntry, OperatorRequest,
-    OperatorResponse, OperatorSessionInfo, OperatorThinkingLevel as ThinkingLevel,
-    OperatorToolStatus, OperatorTreeEntryKind, OperatorTurnId, OperatorTurnIdentity,
-    OperatorTurnState, OperatorWorkerEvent, Request, Response, SessionId, SessionRunId,
+    ClientMessage, FIRST_CLASS_OPERATOR_PROVIDERS, MAX_OPERATOR_TEXT_BYTES,
+    OperatorBranchSummaryRequest, OperatorContext, OperatorConversationId as Id,
+    OperatorConversationSummary as Summary, OperatorHistory, OperatorMessage,
+    OperatorMessageContent, OperatorModelCatalogEntry, OperatorRequest, OperatorResponse,
+    OperatorSessionInfo, OperatorThinkingLevel as ThinkingLevel, OperatorToolStatus,
+    OperatorTreeEntryKind, OperatorTurnId, OperatorTurnIdentity, OperatorTurnState,
+    OperatorWorkerEvent, Request, Response, SessionId, SessionRunId, canonical_operator_provider,
+    operator_provider_label,
 };
 use ratatui::{
     Frame,
@@ -57,6 +59,7 @@ pub(super) struct Hub {
 }
 enum OperatorOverlay {
     Reasoning(ReasoningPicker),
+    Provider(ProviderPicker),
     Model(ModelPicker),
     Skills(skills::SkillPicker),
     Session(SessionModal),
@@ -68,6 +71,10 @@ enum PendingOperatorOverlay {
         context: OperatorContext,
     },
     Reasoning,
+    Provider {
+        picker: ProviderPicker,
+        notice: Option<String>,
+    },
     Model {
         picker: ModelPicker,
         notice: Option<String>,
@@ -78,6 +85,7 @@ enum PendingOperatorOverlay {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OperatorOverlayKeymap {
     SkillPicker,
+    ProviderPicker,
     ModelPicker,
     ReasoningPicker,
     SessionModal,
@@ -104,6 +112,18 @@ impl Hub {
     fn reasoning_picker_mut(&mut self) -> Option<&mut ReasoningPicker> {
         match &mut self.overlay {
             Some(OperatorOverlay::Reasoning(picker)) => Some(picker),
+            _ => None,
+        }
+    }
+    fn provider_picker(&self) -> Option<&ProviderPicker> {
+        match &self.overlay {
+            Some(OperatorOverlay::Provider(picker)) => Some(picker),
+            _ => None,
+        }
+    }
+    fn provider_picker_mut(&mut self) -> Option<&mut ProviderPicker> {
+        match &mut self.overlay {
+            Some(OperatorOverlay::Provider(picker)) => Some(picker),
             _ => None,
         }
     }
@@ -160,6 +180,214 @@ pub(super) enum ModelChoice {
     HarnessDefault,
     Catalog(usize),
 }
+pub(super) enum ModelPickerRow<'a> {
+    Header {
+        provider: &'a str,
+        label: Option<&'static str>,
+    },
+    Choice {
+        choice_index: usize,
+        choice: ModelChoice,
+    },
+}
+fn provider_sort_rank<'a>(
+    provider: &'a str,
+    active_provider: Option<&str>,
+) -> (usize, usize, &'a str) {
+    if active_provider == Some(provider) {
+        return (0, 0, "");
+    }
+    if let Some(idx) = FIRST_CLASS_OPERATOR_PROVIDERS
+        .iter()
+        .position(|(id, _)| *id == provider)
+    {
+        return (1, idx, "");
+    }
+    (2, 0, provider)
+}
+fn query_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|token| token.to_ascii_lowercase())
+        .collect()
+}
+fn entry_matches_tokens(entry: &OperatorModelCatalogEntry, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let full = entry.full_id().to_ascii_lowercase();
+    let name = entry.name.as_deref().map(str::to_ascii_lowercase);
+    tokens.iter().all(|token| {
+        full.contains(token)
+            || name.as_ref().is_some_and(|n| n.contains(token))
+            || canonical_operator_provider(token) == entry.provider
+    })
+}
+pub(super) fn resolve_model_query(
+    entries: &[OperatorModelCatalogEntry],
+    query: &str,
+) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = entries
+        .iter()
+        .find(|entry| entry.full_id().eq_ignore_ascii_case(trimmed))
+    {
+        return Some(exact.full_id());
+    }
+    if let Some((prov, id)) = trimmed.split_once('/') {
+        let canonical = canonical_operator_provider(prov);
+        if let Some(exact) = entries
+            .iter()
+            .find(|entry| entry.provider == canonical && entry.id.eq_ignore_ascii_case(id))
+        {
+            return Some(exact.full_id());
+        }
+    }
+    let id_matches: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.id.eq_ignore_ascii_case(trimmed))
+        .collect();
+    if id_matches.len() == 1 {
+        return Some(id_matches[0].full_id());
+    }
+    let tokens = query_tokens(trimmed);
+    let token_matches: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry_matches_tokens(entry, &tokens))
+        .collect();
+    if token_matches.len() == 1 {
+        return Some(token_matches[0].full_id());
+    }
+    None
+}
+fn provider_unconfigured_hint(provider: &str) -> String {
+    format!("{provider} is not configured; run `ovrcr operator auth set {provider}`.")
+}
+pub(super) struct ProviderEntry {
+    pub(super) provider: String,
+    pub(super) display_label: Option<&'static str>,
+    pub(super) model_count: usize,
+    pub(super) remembered_model: Option<String>,
+    pub(super) sole_model: Option<String>,
+    pub(super) configured: bool,
+}
+pub(super) struct ProviderPicker {
+    pub(super) entries: Vec<OperatorModelCatalogEntry>,
+    pub(super) rows: Vec<ProviderEntry>,
+    pub(super) query: String,
+    pub(super) cursor: TextCursor,
+    pub(super) selected: usize,
+}
+impl ProviderPicker {
+    fn new(
+        entries: Vec<OperatorModelCatalogEntry>,
+        active_model: Option<&str>,
+        provider_models: &BTreeMap<String, String>,
+        initial_query: String,
+    ) -> Self {
+        let active_provider = active_model.and_then(|m| m.split_once('/').map(|(p, _)| p));
+        let mut counts: BTreeMap<String, (usize, Option<String>)> = BTreeMap::new();
+        for entry in &entries {
+            let slot = counts.entry(entry.provider.clone()).or_insert((0, None));
+            slot.0 += 1;
+            if slot.0 == 1 {
+                slot.1 = Some(entry.id.clone());
+            } else {
+                slot.1 = None;
+            }
+        }
+        let mut configured_names: Vec<String> = counts.keys().cloned().collect();
+        configured_names.sort_by(|a, b| {
+            provider_sort_rank(a, active_provider).cmp(&provider_sort_rank(b, active_provider))
+        });
+        let mut rows = Vec::new();
+        for provider in configured_names {
+            let (model_count, sole_model) = counts.remove(&provider).unwrap_or((0, None));
+            let remembered_model = provider_models
+                .get(&provider)
+                .filter(|id| {
+                    entries
+                        .iter()
+                        .any(|e| e.provider == provider && e.id == **id)
+                })
+                .cloned();
+            let display_label = operator_provider_label(&provider);
+            rows.push(ProviderEntry {
+                provider,
+                display_label,
+                model_count,
+                remembered_model,
+                sole_model,
+                configured: true,
+            });
+        }
+        for &(provider, label) in FIRST_CLASS_OPERATOR_PROVIDERS {
+            if !rows.iter().any(|row| row.provider == provider) {
+                rows.push(ProviderEntry {
+                    provider: provider.to_owned(),
+                    display_label: Some(label),
+                    model_count: 0,
+                    remembered_model: None,
+                    sole_model: None,
+                    configured: false,
+                });
+            }
+        }
+        let mut query = String::new();
+        let mut cursor = TextCursor::default();
+        cursor.insert(&mut query, &initial_query);
+        let mut picker = Self {
+            entries,
+            rows,
+            query,
+            cursor,
+            selected: 0,
+        };
+        picker.select_preferred(active_model);
+        picker
+    }
+    pub(super) fn filtered_rows(&self) -> Vec<usize> {
+        let tokens = query_tokens(&self.query);
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let prov = row.provider.to_ascii_lowercase();
+                let label = row.display_label.map(str::to_ascii_lowercase);
+                tokens.iter().all(|token| {
+                    prov.contains(token)
+                        || label.as_ref().is_some_and(|l| l.contains(token))
+                        || canonical_operator_provider(token) == row.provider
+                })
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+    fn select_preferred(&mut self, active_model: Option<&str>) {
+        let active_provider = active_model.and_then(|m| m.split_once('/').map(|(p, _)| p));
+        let filtered = self.filtered_rows();
+        self.selected = active_provider
+            .and_then(|active| {
+                filtered
+                    .iter()
+                    .position(|&idx| self.rows[idx].provider == active)
+            })
+            .unwrap_or(0);
+    }
+    fn on_query_changed(&mut self, active_model: Option<&str>) {
+        if self.query.trim().is_empty() {
+            self.select_preferred(active_model);
+        } else {
+            self.selected = 0;
+        }
+    }
+}
 pub(super) struct ModelPicker {
     pub(super) entries: Vec<OperatorModelCatalogEntry>,
     pub(super) query: String,
@@ -168,10 +396,15 @@ pub(super) struct ModelPicker {
 }
 impl ModelPicker {
     fn new(
-        entries: Vec<OperatorModelCatalogEntry>,
+        mut entries: Vec<OperatorModelCatalogEntry>,
         initial_query: String,
         active_model: Option<&str>,
     ) -> Self {
+        let active_provider = active_model.and_then(|m| m.split_once('/').map(|(p, _)| p));
+        entries.sort_by(|a, b| {
+            provider_sort_rank(&a.provider, active_provider)
+                .cmp(&provider_sort_rank(&b.provider, active_provider))
+        });
         let mut query = String::new();
         let mut cursor = TextCursor::default();
         cursor.insert(&mut query, &initial_query);
@@ -185,22 +418,45 @@ impl ModelPicker {
         picker
     }
     pub(super) fn filtered_choices(&self) -> Vec<ModelChoice> {
-        let needle = self.query.trim().to_lowercase();
+        let tokens = query_tokens(&self.query);
         let mut choices = Vec::new();
-        if needle.is_empty() || "harness default (pi profile default)".contains(&needle) {
+        let default_text = "harness default (pi profile default)";
+        if tokens.is_empty() || tokens.iter().all(|t| default_text.contains(t)) {
             choices.push(ModelChoice::HarnessDefault);
         }
         for (idx, entry) in self.entries.iter().enumerate() {
-            let id_match = entry.full_id().to_lowercase().contains(&needle);
-            let name_match = entry
-                .name
-                .as_deref()
-                .is_some_and(|name| name.to_lowercase().contains(&needle));
-            if needle.is_empty() || id_match || name_match {
+            if entry_matches_tokens(entry, &tokens) {
                 choices.push(ModelChoice::Catalog(idx));
             }
         }
         choices
+    }
+    pub(super) fn visual_rows(&self) -> (Vec<ModelChoice>, Vec<ModelPickerRow<'_>>, usize) {
+        let filtered = self.filtered_choices();
+        let selected_choice = self.selected.min(filtered.len().saturating_sub(1));
+        let mut rows = Vec::new();
+        let mut last_provider: Option<&str> = None;
+        let mut selected_visual = 0;
+        for (choice_index, &choice) in filtered.iter().enumerate() {
+            if let ModelChoice::Catalog(idx) = choice {
+                let provider = self.entries[idx].provider.as_str();
+                if last_provider != Some(provider) {
+                    last_provider = Some(provider);
+                    rows.push(ModelPickerRow::Header {
+                        provider,
+                        label: operator_provider_label(provider),
+                    });
+                }
+            }
+            if choice_index == selected_choice {
+                selected_visual = rows.len();
+            }
+            rows.push(ModelPickerRow::Choice {
+                choice_index,
+                choice,
+            });
+        }
+        (filtered, rows, selected_visual)
     }
     pub(super) fn choice_is_active(&self, choice: ModelChoice, active_model: Option<&str>) -> bool {
         match choice {
@@ -400,8 +656,13 @@ impl Chat {
 }
 #[derive(Clone)]
 enum ModelIntent {
-    OpenPicker,
-    ResolveArg {
+    OpenModelPicker,
+    ResolveModelArg {
+        query: String,
+        from_quick: Option<u64>,
+    },
+    OpenProviderPicker,
+    ResolveProviderArg {
         query: String,
         from_quick: Option<u64>,
     },
@@ -409,6 +670,7 @@ enum ModelIntent {
 enum Pending {
     ReasoningSetting,
     ModelSetting,
+    ProviderModelSetting,
     Models {
         intent: ModelIntent,
     },
@@ -851,6 +1113,9 @@ impl Dashboard {
                                 self.operator_run_thinking(args, true)
                             }
                             slash::SlashCommandKind::Skills => self.operator_run_skills(true),
+                            slash::SlashCommandKind::Provider => {
+                                self.operator_run_provider(args, true)
+                            }
                             slash::SlashCommandKind::Model => self.operator_run_model(args, true),
                             slash::SlashCommandKind::New => self.operator_run_new(args, true),
                             slash::SlashCommandKind::Session => {
@@ -1238,6 +1503,7 @@ impl Dashboard {
     pub(super) fn operator_overlay_keymap(&self) -> Option<OperatorOverlayKeymap> {
         match &self.operator.overlay {
             Some(OperatorOverlay::Skills(_)) => Some(OperatorOverlayKeymap::SkillPicker),
+            Some(OperatorOverlay::Provider(_)) => Some(OperatorOverlayKeymap::ProviderPicker),
             Some(OperatorOverlay::Model(_)) => Some(OperatorOverlayKeymap::ModelPicker),
             Some(OperatorOverlay::Reasoning(_)) => Some(OperatorOverlayKeymap::ReasoningPicker),
             Some(OperatorOverlay::Session(_)) => Some(OperatorOverlayKeymap::SessionModal),
@@ -2031,17 +2297,39 @@ impl Dashboard {
         });
     }
 
+    fn operator_write_provider_model_setting(&mut self, provider: &str, id: &str) {
+        let request_id = self.next_request_id();
+        self.operator
+            .pending
+            .insert(request_id, Pending::ProviderModelSetting);
+        self.enqueue_request(ClientMessage {
+            request_id,
+            request: Request::SetSetting {
+                path: format!("operator.provider_models.{}", toml_edit::Key::new(provider)),
+                value: Some(toml_edit::Value::from(id).to_string()),
+            },
+        });
+    }
+
     fn operator_apply_model_selection(&mut self, model: Option<&str>, from_quick: bool) {
-        if matches!(self.operator.overlay, Some(OperatorOverlay::Model(_))) {
+        if matches!(
+            self.operator.overlay,
+            Some(OperatorOverlay::Model(_) | OperatorOverlay::Provider(_))
+        ) {
             self.operator.overlay = None;
         }
         if matches!(
             self.operator.pending_overlay,
-            Some(PendingOperatorOverlay::Model { .. })
+            Some(PendingOperatorOverlay::Model { .. } | PendingOperatorOverlay::Provider { .. })
         ) {
             self.operator.pending_overlay = None;
         }
         self.operator_write_model_setting(model);
+        if let Some(full_id) = model
+            && let Some((provider, id)) = full_id.split_once('/')
+        {
+            self.operator_write_provider_model_setting(provider, id);
+        }
         let confirmation = match model {
             Some(id) => format!("Set Operator model to {}.", display_text(id)),
             None => "Set Operator model to Harness default.".into(),
@@ -2084,6 +2372,65 @@ impl Dashboard {
         }
     }
 
+    fn operator_install_provider_picker(&mut self, picker: ProviderPicker, notice: Option<String>) {
+        self.operator.clear_overlays();
+        self.operator.error = None;
+        if let Some(chat) = self.operator.chat.as_mut() {
+            chat.error = None;
+            chat.notice = notice;
+            if self.operator.visible {
+                self.operator.set_overlay(OperatorOverlay::Provider(picker));
+            }
+        } else if self.operator.visible {
+            self.operator.pending_overlay =
+                Some(PendingOperatorOverlay::Provider { picker, notice });
+        }
+    }
+
+    fn operator_run_provider(&mut self, args: &str, from_quick: bool) -> DashboardAction {
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            if let Some(chat) = self.operator.chat.as_mut() {
+                chat.draft.clear();
+                chat.cursor = TextCursor::default();
+                chat.error = None;
+                chat.notice = None;
+            }
+            self.operator.slash_selected = 0;
+            self.operator.slash_dismissed_for = None;
+            if from_quick {
+                self.operator.quick = None;
+                self.open_operator();
+            }
+            self.operator_request_models(ModelIntent::OpenProviderPicker);
+            return DashboardAction::Redraw;
+        }
+        if from_quick {
+            let Some(quick) = self.operator.quick.as_mut() else {
+                return DashboardAction::Redraw;
+            };
+            quick.error = None;
+            quick.phase = QuickPhase::CheckingModels;
+            let generation = quick.generation;
+            self.operator_request_models(ModelIntent::ResolveProviderArg {
+                query: trimmed.to_owned(),
+                from_quick: Some(generation),
+            });
+        } else {
+            if let Some(chat) = self.operator.chat.as_mut() {
+                chat.error = None;
+                chat.notice = None;
+            }
+            self.operator.slash_selected = 0;
+            self.operator.slash_dismissed_for = None;
+            self.operator_request_models(ModelIntent::ResolveProviderArg {
+                query: trimmed.to_owned(),
+                from_quick: None,
+            });
+        }
+        DashboardAction::Redraw
+    }
+
     fn operator_run_model(&mut self, args: &str, from_quick: bool) -> DashboardAction {
         let trimmed = args.trim();
         if trimmed.eq_ignore_ascii_case("default") {
@@ -2103,7 +2450,7 @@ impl Dashboard {
                 self.operator.quick = None;
                 self.open_operator();
             }
-            self.operator_request_models(ModelIntent::OpenPicker);
+            self.operator_request_models(ModelIntent::OpenModelPicker);
             return DashboardAction::Redraw;
         }
         if from_quick {
@@ -2113,7 +2460,7 @@ impl Dashboard {
             quick.error = None;
             quick.phase = QuickPhase::CheckingModels;
             let generation = quick.generation;
-            self.operator_request_models(ModelIntent::ResolveArg {
+            self.operator_request_models(ModelIntent::ResolveModelArg {
                 query: trimmed.to_owned(),
                 from_quick: Some(generation),
             });
@@ -2124,10 +2471,100 @@ impl Dashboard {
             }
             self.operator.slash_selected = 0;
             self.operator.slash_dismissed_for = None;
-            self.operator_request_models(ModelIntent::ResolveArg {
+            self.operator_request_models(ModelIntent::ResolveModelArg {
                 query: trimmed.to_owned(),
                 from_quick: None,
             });
+        }
+        DashboardAction::Redraw
+    }
+
+    fn operator_provider_key(&mut self, key: KeyEvent) -> DashboardAction {
+        let active = self.settings.operator.model.clone();
+        let Some(picker) = self.operator.provider_picker_mut() else {
+            return DashboardAction::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.operator.clear_overlays();
+                return DashboardAction::Redraw;
+            }
+            KeyCode::Up if key.modifiers.is_empty() => {
+                picker.selected = picker.selected.saturating_sub(1);
+                return DashboardAction::Redraw;
+            }
+            KeyCode::Down if key.modifiers.is_empty() => {
+                let len = picker.filtered_rows().len();
+                if len > 0 {
+                    picker.selected = (picker.selected + 1).min(len - 1);
+                }
+                return DashboardAction::Redraw;
+            }
+            KeyCode::Right | KeyCode::Tab if key.modifiers.is_empty() => {
+                let filtered = picker.filtered_rows();
+                let Some(&row_idx) = filtered.get(picker.selected) else {
+                    return DashboardAction::Redraw;
+                };
+                let row = &picker.rows[row_idx];
+                let provider = row.provider.clone();
+                let configured = row.configured;
+                let entries = picker.entries.clone();
+                if !configured {
+                    self.operator.clear_overlays();
+                    if let Some(chat) = self.operator.chat.as_mut() {
+                        chat.notice = None;
+                        chat.error = Some(provider_unconfigured_hint(&provider));
+                    }
+                    return DashboardAction::Redraw;
+                }
+                let model_picker =
+                    ModelPicker::new(entries, format!("{provider}/"), active.as_deref());
+                self.operator_install_model_picker(model_picker, None);
+                return DashboardAction::Redraw;
+            }
+            KeyCode::Enter if key.modifiers.is_empty() => {
+                let filtered = picker.filtered_rows();
+                let Some(&row_idx) = filtered.get(picker.selected) else {
+                    return DashboardAction::Redraw;
+                };
+                let row = &picker.rows[row_idx];
+                let provider = row.provider.clone();
+                let configured = row.configured;
+                let remembered = row.remembered_model.clone();
+                let sole = row.sole_model.clone();
+                let entries = picker.entries.clone();
+                if !configured {
+                    self.operator.clear_overlays();
+                    if let Some(chat) = self.operator.chat.as_mut() {
+                        chat.notice = None;
+                        chat.error = Some(provider_unconfigured_hint(&provider));
+                    }
+                    return DashboardAction::Redraw;
+                }
+                if let Some(model_id) = remembered.or(sole) {
+                    self.operator_apply_model_selection(
+                        Some(&format!("{provider}/{model_id}")),
+                        false,
+                    );
+                } else {
+                    let model_picker =
+                        ModelPicker::new(entries, format!("{provider}/"), active.as_deref());
+                    self.operator_install_model_picker(
+                        model_picker,
+                        Some(format!("Choose a model for {provider}.")),
+                    );
+                }
+                return DashboardAction::Redraw;
+            }
+            _ => {}
+        }
+        if edit_modal_line(
+            &mut picker.query,
+            &mut picker.cursor,
+            key,
+            MAX_MODEL_FILTER_BYTES,
+        ) {
+            picker.on_query_changed(active.as_deref());
         }
         DashboardAction::Redraw
     }
@@ -2215,6 +2652,7 @@ impl Dashboard {
         }
         match &self.operator.overlay {
             Some(OperatorOverlay::Skills(_)) => return self.operator_skills_key(key),
+            Some(OperatorOverlay::Provider(_)) => return self.operator_provider_key(key),
             Some(OperatorOverlay::Model(_)) => return self.operator_model_key(key),
             Some(OperatorOverlay::Reasoning(_)) => return self.operator_reasoning_key(key),
             Some(OperatorOverlay::Session(_)) => return self.operator_session_modal_key(key),
@@ -2224,6 +2662,9 @@ impl Dashboard {
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('t') {
             self.operator_open_reasoning();
             return DashboardAction::Redraw;
+        }
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('p') {
+            return self.operator_run_model("", false);
         }
         if !self.operator.transcript_focus
             && key.modifiers != KeyModifiers::NONE
@@ -2271,6 +2712,7 @@ impl Dashboard {
                         slash::SlashCommandKind::Copy => self.operator_run_copy("", false),
                         slash::SlashCommandKind::Thinking => self.operator_run_thinking("", false),
                         slash::SlashCommandKind::Skills => self.operator_run_skills(false),
+                        slash::SlashCommandKind::Provider => self.operator_run_provider("", false),
                         slash::SlashCommandKind::Model => self.operator_run_model("", false),
                         slash::SlashCommandKind::New => self.operator_run_new("", false),
                         slash::SlashCommandKind::Session => self.operator_run_session("", false),
@@ -2309,10 +2751,10 @@ impl Dashboard {
                 }
                 return DashboardAction::Redraw;
             }
-            // Ctrl-l and Ctrl-x are commands, never draft text.
+            // Ctrl-l, Ctrl-p and Ctrl-x are commands, never draft text.
             let before = chat.draft.clone();
             if !(key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('l' | 'x')))
+                && matches!(key.code, KeyCode::Char('l' | 'p' | 'x')))
                 && chat.cursor.edit_key(&mut chat.draft, key)
             {
                 if chat.draft != before {
@@ -2438,6 +2880,9 @@ impl Dashboard {
                             self.operator_run_thinking(args, false)
                         }
                         slash::SlashCommandKind::Skills => self.operator_run_skills(false),
+                        slash::SlashCommandKind::Provider => {
+                            self.operator_run_provider(args, false)
+                        }
                         slash::SlashCommandKind::Model => self.operator_run_model(args, false),
                         slash::SlashCommandKind::New => self.operator_run_new(args, false),
                         slash::SlashCommandKind::Session => self.operator_run_session(args, false),
@@ -2497,6 +2942,18 @@ impl Dashboard {
                 MAX_MODEL_FILTER_BYTES,
             ) {
                 picker.selected = 0;
+            }
+            return DashboardAction::Redraw;
+        }
+        if let Some(picker) = self.operator.provider_picker_mut() {
+            if paste_modal_line(
+                &mut picker.query,
+                &mut picker.cursor,
+                text,
+                MAX_MODEL_FILTER_BYTES,
+            ) {
+                let active = self.settings.operator.model.clone();
+                picker.on_query_changed(active.as_deref());
             }
             return DashboardAction::Redraw;
         }
@@ -2643,7 +3100,10 @@ impl Dashboard {
             return false;
         };
         match &pending {
-            Pending::ReasoningSetting | Pending::ModelSetting | Pending::Models { .. } => {}
+            Pending::ReasoningSetting
+            | Pending::ModelSetting
+            | Pending::ProviderModelSetting
+            | Pending::Models { .. } => {}
             Pending::Current => {}
             Pending::Open { .. } => self.operator.loading = false,
             Pending::Read { .. } => {
@@ -2689,20 +3149,31 @@ impl Dashboard {
             }
             if let Pending::Models { intent } = &pending {
                 match intent {
-                    ModelIntent::ResolveArg {
+                    ModelIntent::ResolveModelArg {
+                        from_quick: Some(generation),
+                        ..
+                    }
+                    | ModelIntent::ResolveProviderArg {
                         from_quick: Some(generation),
                         ..
                     } => {
                         self.operator_quick_failed(*generation, message);
                         return true;
                     }
-                    ModelIntent::OpenPicker
-                    | ModelIntent::ResolveArg {
+                    ModelIntent::OpenModelPicker
+                    | ModelIntent::OpenProviderPicker
+                    | ModelIntent::ResolveModelArg {
+                        from_quick: None, ..
+                    }
+                    | ModelIntent::ResolveProviderArg {
                         from_quick: None, ..
                     } => {
                         if matches!(
                             self.operator.pending_overlay,
-                            Some(PendingOperatorOverlay::Model { .. })
+                            Some(
+                                PendingOperatorOverlay::Model { .. }
+                                    | PendingOperatorOverlay::Provider { .. }
+                            )
                         ) {
                             self.operator.pending_overlay = None;
                         }
@@ -2762,10 +3233,13 @@ impl Dashboard {
             return true;
         }
         match (pending, response) {
-            (Pending::ReasoningSetting | Pending::ModelSetting, Response::Ok) => {}
+            (
+                Pending::ReasoningSetting | Pending::ModelSetting | Pending::ProviderModelSetting,
+                Response::Ok,
+            ) => {}
             (Pending::Models { intent }, Response::Operator(OperatorResponse::Models(entries))) => {
                 match intent {
-                    ModelIntent::OpenPicker => {
+                    ModelIntent::OpenModelPicker => {
                         let notice = entries
                             .is_empty()
                             .then(|| EMPTY_MODEL_CATALOG_NOTICE.to_owned());
@@ -2776,7 +3250,7 @@ impl Dashboard {
                         );
                         self.operator_install_model_picker(picker, notice);
                     }
-                    ModelIntent::ResolveArg { query, from_quick } => {
+                    ModelIntent::ResolveModelArg { query, from_quick } => {
                         if let Some(generation) = from_quick {
                             let still_waiting = self.operator.quick.as_ref().is_some_and(|q| {
                                 q.generation == generation
@@ -2787,10 +3261,9 @@ impl Dashboard {
                                 return true;
                             }
                         }
-                        if let Some(exact) = entries.iter().find(|entry| entry.full_id() == query) {
-                            let exact_id = exact.full_id();
+                        if let Some(resolved_id) = resolve_model_query(entries, &query) {
                             self.operator_apply_model_selection(
-                                Some(&exact_id),
+                                Some(&resolved_id),
                                 from_quick.is_some(),
                             );
                         } else {
@@ -2820,6 +3293,136 @@ impl Dashboard {
                                 None
                             };
                             self.operator_install_model_picker(picker, notice);
+                        }
+                    }
+                    ModelIntent::OpenProviderPicker => {
+                        let picker = ProviderPicker::new(
+                            entries.clone(),
+                            self.settings.operator.model.as_deref(),
+                            &self.settings.operator.provider_models,
+                            String::new(),
+                        );
+                        let notice = entries
+                            .is_empty()
+                            .then(|| EMPTY_MODEL_CATALOG_NOTICE.to_owned());
+                        self.operator_install_provider_picker(picker, notice);
+                    }
+                    ModelIntent::ResolveProviderArg { query, from_quick } => {
+                        if let Some(generation) = from_quick {
+                            let still_waiting = self.operator.quick.as_ref().is_some_and(|q| {
+                                q.generation == generation
+                                    && q.phase == QuickPhase::CheckingModels
+                                    && q.visible
+                            });
+                            if !still_waiting {
+                                return true;
+                            }
+                        }
+                        let canonical = canonical_operator_provider(&query);
+                        let configured_providers: Vec<String> = {
+                            let mut set = BTreeSet::new();
+                            for entry in entries {
+                                set.insert(entry.provider.clone());
+                            }
+                            set.into_iter().collect()
+                        };
+                        let exact_configured = configured_providers
+                            .iter()
+                            .find(|p| *p == &canonical)
+                            .cloned();
+                        let prefix_matches: Vec<String> = configured_providers
+                            .iter()
+                            .filter(|p| p.starts_with(&canonical))
+                            .cloned()
+                            .collect();
+                        let matched = exact_configured.or_else(|| {
+                            (prefix_matches.len() == 1).then(|| prefix_matches[0].clone())
+                        });
+                        if let Some(provider) = matched {
+                            let remembered = self
+                                .settings
+                                .operator
+                                .provider_models
+                                .get(&provider)
+                                .filter(|id| {
+                                    entries
+                                        .iter()
+                                        .any(|e| e.provider == provider && e.id == **id)
+                                })
+                                .map(|id| format!("{provider}/{id}"));
+                            let provider_entries: Vec<_> =
+                                entries.iter().filter(|e| e.provider == provider).collect();
+                            let sole = (provider_entries.len() == 1)
+                                .then(|| provider_entries[0].full_id());
+                            if let Some(full_id) = remembered.or(sole) {
+                                self.operator_apply_model_selection(
+                                    Some(&full_id),
+                                    from_quick.is_some(),
+                                );
+                            } else {
+                                if let Some(chat) = self.operator.chat.as_mut() {
+                                    chat.draft.clear();
+                                    chat.cursor = TextCursor::default();
+                                }
+                                self.operator.slash_selected = 0;
+                                self.operator.slash_dismissed_for = None;
+                                if from_quick.is_some() {
+                                    self.operator.quick = None;
+                                    self.open_operator();
+                                }
+                                let picker = ModelPicker::new(
+                                    entries.clone(),
+                                    format!("{provider}/"),
+                                    self.settings.operator.model.as_deref(),
+                                );
+                                self.operator_install_model_picker(
+                                    picker,
+                                    Some(format!("Choose a model for {provider}.")),
+                                );
+                            }
+                        } else if FIRST_CLASS_OPERATOR_PROVIDERS
+                            .iter()
+                            .any(|(id, _)| *id == canonical)
+                        {
+                            let hint = provider_unconfigured_hint(&canonical);
+                            if let Some(generation) = from_quick {
+                                self.operator_quick_failed(generation, &hint);
+                            } else {
+                                if let Some(chat) = self.operator.chat.as_mut() {
+                                    chat.draft.clear();
+                                    chat.cursor = TextCursor::default();
+                                }
+                                self.operator.slash_selected = 0;
+                                self.operator.slash_dismissed_for = None;
+                                let picker = ProviderPicker::new(
+                                    entries.clone(),
+                                    self.settings.operator.model.as_deref(),
+                                    &self.settings.operator.provider_models,
+                                    canonical,
+                                );
+                                self.operator_install_provider_picker(picker, Some(hint));
+                            }
+                        } else {
+                            if let Some(chat) = self.operator.chat.as_mut() {
+                                chat.draft.clear();
+                                chat.cursor = TextCursor::default();
+                            }
+                            self.operator.slash_selected = 0;
+                            self.operator.slash_dismissed_for = None;
+                            if from_quick.is_some() {
+                                self.operator.quick = None;
+                                self.open_operator();
+                            }
+                            let picker = ProviderPicker::new(
+                                entries.clone(),
+                                self.settings.operator.model.as_deref(),
+                                &self.settings.operator.provider_models,
+                                query.clone(),
+                            );
+                            let notice = picker.filtered_rows().is_empty().then(|| {
+                                format!("No Operator providers match \"{}\".", display_text(&query))
+                            });
+                            self.operator_install_provider_picker(picker, notice);
                         }
                     }
                 }
@@ -2859,6 +3462,9 @@ impl Dashboard {
                             && self.operator.visible
                         {
                             match pending_overlay {
+                                PendingOperatorOverlay::Provider { picker, notice } => {
+                                    self.operator_install_provider_picker(picker, notice);
+                                }
                                 PendingOperatorOverlay::Model { picker, notice } => {
                                     self.operator_install_model_picker(picker, notice);
                                 }

@@ -201,7 +201,7 @@ fn operator_cli_exposes_setup_and_models_and_hides_worker() {
         String::from_utf8_lossy(&output.stderr)
     );
     let help = String::from_utf8_lossy(&output.stdout);
-    for command in ["setup", "models"] {
+    for command in ["setup", "auth", "models"] {
         assert!(help.contains(command), "missing {command}: {help}");
     }
     assert!(!help.contains("worker"), "worker must stay hidden: {help}");
@@ -3488,4 +3488,300 @@ fn session_info_reports_builtin_pi_context_window_and_branched_epoch_tool_counts
     assert_eq!(info.tool_results, 0);
     assert_eq!(info.epoch_tool_calls, 1);
     assert_eq!(info.epoch_tool_results, 1);
+}
+
+#[test]
+fn operator_auth_cli_manages_claude_gemini_deepseek_credentials_privately() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let live = Live::idle();
+    let anthropic_sentinel = "sk-ant-FIXTURE-SENTINEL-claude-91c2";
+    let gemini_cmd = "op read op://Personal/Gemini/api-key";
+    let deepseek_sentinel = "sk-ds-FIXTURE-SENTINEL-deepseek-44b8";
+    let missing_pi = live.root.path().join("nonexistent-pi");
+
+    // 1. `--from-env` with alias `claude` -> `anthropic`, mode 0600, zero secret leakage.
+    let claude_out = live
+        .command()
+        .args(["operator", "auth", "set", "claude", "--from-env"])
+        .env("ANTHROPIC_API_KEY", anthropic_sentinel)
+        .env("OVRCR_PI_EXECUTABLE", &missing_pi)
+        .output()
+        .unwrap();
+    assert!(
+        claude_out.status.success(),
+        "claude auth set failed: {}",
+        String::from_utf8_lossy(&claude_out.stderr)
+    );
+    let claude_stdout = String::from_utf8_lossy(&claude_out.stdout);
+    let claude_stderr = String::from_utf8_lossy(&claude_out.stderr);
+    assert!(
+        !claude_stdout.contains(anthropic_sentinel) && !claude_stderr.contains(anthropic_sentinel),
+        "secret sentinel must never appear in stdout/stderr"
+    );
+    let auth_path = live.config.join("operator-pi/auth.json");
+    let meta = std::fs::symlink_metadata(&auth_path).unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o600, "auth.json must be mode 0600");
+
+    // 2. `--command` with alias `gemini` -> `google`, preserves `anthropic`, rejects overwrite without `--force`.
+    let gemini_out = live
+        .command()
+        .args([
+            "--json",
+            "operator",
+            "auth",
+            "set",
+            "gemini",
+            "--command",
+            gemini_cmd,
+        ])
+        .env("OVRCR_PI_EXECUTABLE", &missing_pi)
+        .output()
+        .unwrap();
+    assert!(
+        gemini_out.status.success(),
+        "gemini auth set failed: {}",
+        String::from_utf8_lossy(&gemini_out.stderr)
+    );
+    let gemini_json: Value = serde_json::from_slice(&gemini_out.stdout).unwrap();
+    assert_eq!(gemini_json["provider"], "google");
+    assert_eq!(gemini_json["kind"], "command");
+
+    let blocked_overwrite = live
+        .command()
+        .args([
+            "operator",
+            "auth",
+            "set",
+            "google",
+            "--command",
+            "op read op://Other/Key",
+        ])
+        .env("OVRCR_PI_EXECUTABLE", &missing_pi)
+        .output()
+        .unwrap();
+    assert!(
+        !blocked_overwrite.status.success(),
+        "overwrite without --force must fail"
+    );
+
+    let forced_overwrite = live
+        .command()
+        .args([
+            "operator",
+            "auth",
+            "set",
+            "google",
+            "--force",
+            "--command",
+            "op read op://Work/Gemini/key",
+        ])
+        .env("OVRCR_PI_EXECUTABLE", &missing_pi)
+        .output()
+        .unwrap();
+    assert!(
+        forced_overwrite.status.success(),
+        "--force overwrite failed: {}",
+        String::from_utf8_lossy(&forced_overwrite.stderr)
+    );
+
+    // 3. Piped stdin for `deepseek`, never printing the secret sentinel.
+    let mut ds_child = live
+        .command()
+        .args(["operator", "auth", "set", "deepseek"])
+        .env("OVRCR_PI_EXECUTABLE", &missing_pi)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ds_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{deepseek_sentinel}\n").as_bytes())
+        .unwrap();
+    let ds_out = ds_child.wait_with_output().unwrap();
+    assert!(
+        ds_out.status.success(),
+        "piped stdin auth set failed: {}",
+        String::from_utf8_lossy(&ds_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&ds_out.stdout).contains(deepseek_sentinel)
+            && !String::from_utf8_lossy(&ds_out.stderr).contains(deepseek_sentinel)
+    );
+
+    // 4. `auth status --json` and plain text report kinds cleanly with zero secrets.
+    let status_json = live
+        .command()
+        .args(["--json", "operator", "auth", "status"])
+        .output()
+        .unwrap();
+    assert!(status_json.status.success());
+    let status_text = String::from_utf8_lossy(&status_json.stdout);
+    assert!(
+        !status_text.contains(anthropic_sentinel)
+            && !status_text.contains(deepseek_sentinel)
+            && !status_text.contains("op://Work/Gemini/key")
+    );
+    let decoded: Value = serde_json::from_slice(&status_json.stdout).unwrap();
+    let providers = decoded["providers"].as_array().unwrap();
+    assert!(providers.iter().any(|p| p["provider"] == "anthropic"
+        && p["configured"] == true
+        && p["kind"] == "api_key"));
+    assert!(
+        providers.iter().any(|p| p["provider"] == "google"
+            && p["configured"] == true
+            && p["kind"] == "command")
+    );
+    assert!(
+        providers.iter().any(|p| p["provider"] == "deepseek"
+            && p["configured"] == true
+            && p["kind"] == "api_key")
+    );
+    assert!(
+        providers
+            .iter()
+            .any(|p| p["provider"] == "openai" && p["configured"] == false)
+    );
+
+    let plain_status = live
+        .command()
+        .args(["operator", "auth", "status"])
+        .output()
+        .unwrap();
+    assert!(plain_status.status.success());
+    let plain_str = String::from_utf8_lossy(&plain_status.stdout);
+    assert!(
+        plain_str.contains("anthropic")
+            && plain_str.contains("configured (api_key)")
+            && plain_str.contains("google")
+            && plain_str.contains("configured (command)")
+            && plain_str.contains("openai")
+            && plain_str.contains("not configured"),
+        "unexpected plain status output:\n{plain_str}"
+    );
+
+    // 5. `remove` removes only the target entry, keeps siblings, is idempotent on absent entries,
+    //    and rejects invalid empty provider names.
+    let rm = live
+        .command()
+        .args(["operator", "auth", "remove", "claude"])
+        .output()
+        .unwrap();
+    assert!(rm.status.success());
+    let stored: Value = serde_json::from_slice(&std::fs::read(&auth_path).unwrap()).unwrap();
+    assert!(stored.get("anthropic").is_none());
+    assert_eq!(stored["google"]["key"], "!op read op://Work/Gemini/key");
+    assert_eq!(stored["deepseek"]["key"], deepseek_sentinel);
+
+    let rm_again = live
+        .command()
+        .args(["--json", "operator", "auth", "remove", "claude"])
+        .output()
+        .unwrap();
+    assert!(rm_again.status.success());
+    let rm_json: Value = serde_json::from_slice(&rm_again.stdout).unwrap();
+    assert_eq!(rm_json["provider"], "anthropic");
+    assert_eq!(rm_json["removed"], false);
+
+    let rm_invalid = live
+        .command()
+        .args(["operator", "auth", "remove", ""])
+        .output()
+        .unwrap();
+    assert!(!rm_invalid.status.success());
+}
+
+#[test]
+fn anthropic_and_google_models_discover_and_run_turns_with_clean_env() {
+    use std::ffi::OsStr;
+
+    let mut scenario = Scenario::new();
+    scenario
+        .models(vec![
+            ("anthropic", "claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            ("google", "gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ])
+        .default_model("anthropic", "claude-sonnet-4-6")
+        .prompt_steps(vec![
+            vec![Step::assistant("Reply from Claude API."), Step::Settle],
+            vec![Step::assistant("Reply from Gemini API."), Step::Settle],
+        ]);
+
+    let live = Live::idle().bounded();
+    let fake = FakePi::install(&live.config, live.root.path());
+    fake.script(&scenario);
+
+    // Verify `ovrcr operator models --json` discovers both Claude and Gemini models.
+    let listed = live
+        .command()
+        .args(["operator", "models", "--json"])
+        .env("OVRCR_PI_EXECUTABLE", &fake.wrapper)
+        .env("GOOGLE_API_KEY", "sk-google-sentinel-must-not-leak")
+        .env("GEMINI_API_KEY", "sk-gemini-sentinel-must-not-leak")
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let listed_json: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(
+        listed_json,
+        json!({
+            "models": [
+                {"provider": "anthropic", "id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6"},
+                {"provider": "google", "id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}
+            ]
+        })
+    );
+
+    // Start server with GOOGLE_API_KEY and GEMINI_API_KEY set in parent env; both turns run cleanly.
+    live.start_binary_env(&[
+        fake_pi::executable_env(&fake),
+        ("GOOGLE_API_KEY", OsStr::new("sk-google-fixture-sentinel")),
+        ("GEMINI_API_KEY", OsStr::new("sk-gemini-fixture-sentinel")),
+    ]);
+    let mut client = OperatorClient::connect(&live);
+
+    assert_eq!(
+        client.exchange(Request::SetSetting {
+            path: "operator.model".into(),
+            value: Some("\"anthropic/claude-sonnet-4-6\"".into()),
+        }),
+        Response::Ok
+    );
+    let opened = client.open();
+    client.submit_turn(&opened, "hello claude");
+    let turn1 = client.wait_stopped(opened.id);
+    assert_eq!(
+        turn1.conversation.model.as_ref().unwrap().provider,
+        "anthropic"
+    );
+    assert_eq!(
+        turn1.conversation.model.as_ref().unwrap().id,
+        "claude-sonnet-4-6"
+    );
+
+    assert_eq!(
+        client.exchange(Request::SetSetting {
+            path: "operator.model".into(),
+            value: Some("\"google/gemini-2.5-pro\"".into()),
+        }),
+        Response::Ok
+    );
+    client.submit_turn(&turn1.conversation, "hello gemini");
+    let turn2 = client.wait_stopped(opened.id);
+    assert_eq!(
+        turn2.conversation.model.as_ref().unwrap().provider,
+        "google"
+    );
+    assert_eq!(
+        turn2.conversation.model.as_ref().unwrap().id,
+        "gemini-2.5-pro"
+    );
 }

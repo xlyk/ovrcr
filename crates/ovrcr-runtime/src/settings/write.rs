@@ -24,6 +24,11 @@ pub fn set(document: &Path, path: &str, value: Option<&str>) -> anyhow::Result<(
         .with_context(fail)?;
     // Findings the edited setting is judged by: the loader's key for it.
     let root = match segments.as_slice() {
+        [Segment::Key(group), Segment::Key(sub), ..]
+            if group == "operator" && sub == "provider_models" =>
+        {
+            "operator.provider_models".to_owned()
+        }
         [Segment::Key(group), ..]
             if group == "quota" || group == "delegation" || group == "operator" =>
         {
